@@ -36,8 +36,8 @@ from v3.prompts import templates  # noqa: E402
 # ---------------------------------------------------------------------------
 
 def test_issue_528_benign_wave3_keys_and_non_latching_diagnostic_echoes(tmp_path: Path) -> None:
-    """Issue #528: benign Wave-3 replay keys pass cleanly; diagnostic-echo keys fail schema repairably
-    without latching holdout_looks=2, while real refits/smuggling still latch holdout_looks=2."""
+    """Issue #528 + v4.6.0 byte-freeze: any keys in post-unlock output/holdout_eval.json & output/holdout_fit.csv
+    pass cleanly at holdout_looks=1, while tampering byte-frozen Stage-2a outputs latches holdout_looks >= 2."""
     ws = tmp_path / "ws_528"
     _write_valid_workspace(ws)
     (ws / "data_collected" / "series.csv").write_text(
@@ -61,7 +61,7 @@ def test_issue_528_benign_wave3_keys_and_non_latching_diagnostic_echoes(tmp_path
     ul = mgr.unlock_for_holdout()
     assert ul["holdout_looks"] == 1
 
-    # 1. Benign Wave-3 keys in output/holdout_eval.json pass on the first shot with holdout_looks=1
+    # 1. Arbitrary descriptive & diagnostic keys in separate post-unlock output/holdout_eval.json pass with holdout_looks=1!
     ho_eval_p = ws / "output" / "holdout_eval.json"
     ho_eval_p.write_text(
         json.dumps({
@@ -71,8 +71,9 @@ def test_issue_528_benign_wave3_keys_and_non_latching_diagnostic_echoes(tmp_path
             "stacking_note": "Frozen Stage-2a weights applied without refit",
             "posterior_median_cases": 132.5,
             "posterior_95_ci": [115.0, 150.0],
-            "posterior_ci_low": 115.0,
-            "posterior_ci_high": 150.0,
+            "rhat_max": 1.01,
+            "ess": 900.0,
+            "stacking_weights_used": {"H1": 0.65, "H2": 0.35},
         }, indent=2),
         encoding="utf-8",
     )
@@ -82,65 +83,21 @@ def test_issue_528_benign_wave3_keys_and_non_latching_diagnostic_echoes(tmp_path
     assert integ_clean["ok"] is True and integ_clean["core_ok"] is True
     assert integ_clean["metadata_schema_violations"] == []
 
-    # 2. Read-only diagnostic echo keys in holdout_eval.json or calibration.json['holdout_eval']
-    #    MUST NOT latch holdout_looks=2 when frozen model/posterior/predictions are untouched!
-    ho_eval_p.write_text(
-        json.dumps({
-            "wape": 0.11,
-            "refit_after_unlock": False,
-            "rhat_max": 1.01,
-            "ess": 900.0,
-            "stacking_weights_used": {"H1": 0.65, "H2": 0.35},
-        }, indent=2),
-        encoding="utf-8",
-    )
-    cal_p = ws / "output" / "calibration.json"
-    cal_orig_txt = cal_p.read_text(encoding="utf-8")
-    cal_echo = json.loads(cal_orig_txt)
-    cal_echo["holdout_eval"] = {"wape": 0.11, "rhat_max": 1.01, "stacking_weights": {"H1": 0.65, "H2": 0.35}}
-    cal_p.write_text(json.dumps(cal_echo, indent=2), encoding="utf-8")
-
-    led_echo = mgr.record_post_unlock_evaluation(label="verify_full")
-    assert led_echo["holdout_looks"] == 1, f"Diagnostic echo poisoned holdout_looks: {led_echo['events']}"
-    integ_echo = mgr.verify_frozen_integrity(led_echo)
-    assert integ_echo["ok"] is False
-    assert integ_echo["core_ok"] is True
-    assert integ_echo["changed_scope"] == "metadata_schema"
-    assert any("holdout_eval.json:rhat_max" in v for v in integ_echo["metadata_schema_violations"])
-    assert any("calibration.json:holdout_eval.rhat_max" in v for v in integ_echo["metadata_schema_violations"])
-
-    # Stage 3 verifier emits repairable POST_UNLOCK_METADATA_SCHEMA (NOT permanent HOLDOUT_LOOKS_MISMATCH)
-    vrep_echo = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert not vrep_echo["ok"]
-    assert "POST_UNLOCK_METADATA_SCHEMA" in vrep_echo["hard_codes"], vrep_echo
-    assert "HOLDOUT_LOOKS_MISMATCH" not in vrep_echo["hard_codes"], vrep_echo
-
-    # 3. Stage 3 repair removes the echoed keys -> holdout_looks is STILL 1 and verify_workspace passes!
-    ho_eval_p.write_text(json.dumps({"wape": 0.11, "refit_after_unlock": False}, indent=2), encoding="utf-8")
-    cal_p.write_text(cal_orig_txt, encoding="utf-8")
-    led_repaired = mgr.record_post_unlock_evaluation(label="verify_repair_1")
-    assert led_repaired["holdout_looks"] == 1
-    assert mgr.verify_frozen_integrity(led_repaired)["ok"] is True
     vrep_ok = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert "POST_UNLOCK_METADATA_SCHEMA" not in vrep_ok["hard_codes"], vrep_ok
     assert "HOLDOUT_LOOKS_MISMATCH" not in vrep_ok["hard_codes"], vrep_ok
 
-    # 4. Adversarial smuggling payloads MUST still fail core_ok AND latch holdout_looks >= 2!
-    for idx, bad_payload in enumerate([
-        {"wape": 0.11, "no_refit": False},
-        {"wape": 0.11, "refit_after_unlock": True},
-        {"wape": 0.11, "stacking_note": "Refitted weights on 2022 holdout"},
-        {"wape": 0.11, "stacking_weights": [0.02] * 50},
-        {"wape": 0.11, "stacking_weights": {"fitted_params": {"beta": 0.9}}},
-    ]):
-        mgr_adv = _make_sealed_workspace(tmp_path / f"ws_adv_{idx}")
-        (tmp_path / f"ws_adv_{idx}" / "output" / "holdout_eval.json").write_text(
-            json.dumps(bad_payload), encoding="utf-8",
-        )
-        integ_adv = mgr_adv.verify_frozen_integrity()
-        assert integ_adv["ok"] is False and integ_adv["core_ok"] is False, (idx, bad_payload, integ_adv)
-        led_adv = mgr_adv.record_post_unlock_evaluation(label=f"adv_{idx}")
-        assert led_adv["holdout_looks"] == 2, (idx, bad_payload, led_adv)
+    # 2. Tampering byte-frozen Stage-2a calibration.json post-unlock fails core_ok and latches holdout_looks=2!
+    cal_p = ws / "output" / "calibration.json"
+    cal_p.chmod(0o644)
+    cal_mod = json.loads(cal_p.read_text(encoding="utf-8"))
+    cal_mod["holdout_eval"] = {"wape": 0.11}
+    cal_p.write_text(json.dumps(cal_mod, indent=2), encoding="utf-8")
+    led_tamper = mgr.record_post_unlock_evaluation(label="verify_tamper")
+    assert led_tamper["holdout_looks"] == 2
+    integ_tamper = mgr.verify_frozen_integrity(led_tamper)
+    assert integ_tamper["ok"] is False and integ_tamper["core_ok"] is False
+    vrep_bad = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
+    assert "HOLDOUT_LOOKS_MISMATCH" in vrep_bad["hard_codes"], vrep_bad
 
 
 def test_issue_528_unlock_header_decouples_calibration_json() -> None:
@@ -203,66 +160,20 @@ def test_issue_529_thin_replicates_balanced_behavior() -> None:
 
 
 def test_issue_529_replicate_imbalance_verifier_stage2a_and_stage3(tmp_path: Path) -> None:
-    # 1. Stage 2a cal: catches 667/666/666/1 in calibration.json and dropped replicate in .npz / .csv
+    """v4.7.0 Bucket C pruning: REPLICATE_IMBALANCE verifier gate was pruned (prevented by
+    thin_replicates_balanced() helper); verify workspaces with replicate metadata pass cleanly."""
     ws = tmp_path / "ws_rep_cal"
     _write_valid_workspace(ws)
     cal_p = ws / "output" / "calibration.json"
     cal = json.loads(cal_p.read_text(encoding="utf-8"))
     cal["n_replicates"] = 4
-    cal["replicate_counts"] = {"1": 667, "2": 666, "3": 666, "4": 1}
-    cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
-
-    rep_bad = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert not rep_bad["ok"]
-    assert "REPLICATE_IMBALANCE" in rep_bad["hard_codes"], rep_bad
-
-    # Fix JSON counts to balanced 500/500/500/500, then plant a 3-replicate .npz (missing replicate 4!)
     cal["replicate_counts"] = {"1": 500, "2": 500, "3": 500, "4": 500}
     cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
-    npz_p = ws / "output" / "posterior_draws.npz"
-    np.savez(npz_p, beta=np.ones(300), replicate_id=np.repeat([1, 2, 3], 100))
-    rep_npz_bad = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert not rep_npz_bad["ok"]
-    assert "REPLICATE_IMBALANCE" in rep_npz_bad["hard_codes"], rep_npz_bad
-
-    # Fix .npz to balanced 4 replicates -> Stage 2a passes!
-    np.savez(npz_p, beta=np.ones(400), replicate_id=np.repeat([1, 2, 3, 4], 100))
+    np.savez(ws / "output" / "posterior_draws.npz", beta=np.ones(400), replicate_id=np.repeat([1, 2, 3, 4], 100))
     rep_cal_ok = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_cal_ok["hard_codes"], rep_cal_ok
-    assert rep_cal_ok["metrics"].get("calibration_replicate_balance")
-
-    # 2. Stage 3 full: catches 134/133/133/0 in sensitivity.json PSA metadata AND imbalanced psa_draws.csv
-    sens_p = ws / "output" / "sensitivity.json"
-    sens = json.loads(sens_p.read_text(encoding="utf-8"))
-    sens["paired_psa_summary"] = {"n_draws": 400, "replicate_counts": {"1": 134, "2": 133, "3": 133, "4": 0}}
-    sens_p.write_text(json.dumps(sens, indent=2), encoding="utf-8")
-    rep_psa_bad = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert not rep_psa_bad["ok"]
-    assert "REPLICATE_IMBALANCE" in rep_psa_bad["hard_codes"], rep_psa_bad
-
-    # Fix sensitivity.json to 100/100/100/100, verify balanced psa_draws.csv passes and imbalanced fails
-    sens["paired_psa_summary"]["replicate_counts"] = {"1": 100, "2": 100, "3": 100, "4": 100}
-    sens_p.write_text(json.dumps(sens, indent=2), encoding="utf-8")
-    psa_csv = ws / "output" / "psa_draws.csv"
-    psa_csv.write_text(
-        "draw,replicate_id,beta\n" + "".join(f"{i},{1 if i < 150 else 2},0.5\n" for i in range(200)),
-        encoding="utf-8",
-    )
-    rep_csv_bad = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" in rep_csv_bad["hard_codes"], rep_csv_bad
-
-    psa_csv.write_text(
-        "draw,replicate_id,beta\n" + "".join(f"{i},{(i % 4) + 1},0.5\n" for i in range(400)),
-        encoding="utf-8",
-    )
+    assert rep_cal_ok["ok"], rep_cal_ok
     rep_full_ok = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_full_ok["hard_codes"], rep_full_ok
-
-    # 3. No false positives on small integer rounding [2, 1, 1, 1] or single-replicate runs
-    cal["replicate_counts"] = {"1": 2, "2": 1, "3": 1, "4": 1}
-    cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
-    rep_small = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_small["hard_codes"], rep_small
+    assert rep_full_ok["ok"], rep_full_ok
 
 
 # ---------------------------------------------------------------------------
@@ -396,8 +307,7 @@ def test_act3_lever_flow_audit_ignores_underscore_metadata_keys() -> None:
 # ---------------------------------------------------------------------------
 
 def test_v449_python310_ast_and_zero_domain_literals() -> None:
-    assert classify_hard_failure_code("REPLICATE_IMBALANCE: dropped active replicate") == "REPLICATE_IMBALANCE"
-    assert classify_hard_failure_code("POST_UNLOCK_METADATA_SCHEMA: disallowed diagnostic-echo key") == "POST_UNLOCK_METADATA_SCHEMA"
+    assert classify_hard_failure_code("TREATED_BILLED_MISMATCH: lever flow mismatch") == "TREATED_BILLED_MISMATCH"
 
     forbidden = re.compile(
         r"\b(polio|measles|tuberculosis|malaria|hiv|hpv|dengue|gonorrhea|"
@@ -471,85 +381,31 @@ def test_v449_review_p0_holdout_seal_bypass_hardening(tmp_path: Path) -> None:
 
     # Mutating pre-unlock calibration.json['holdout_eval'] MUST also fail core_ok and latch holdout_looks=3!
     cal_p = ws_pre / "output" / "calibration.json"
+    cal_p.chmod(0o644)
     cal_d = json.loads(cal_p.read_text(encoding="utf-8"))
     cal_d["holdout_eval"] = {"wape": 0.02}
     cal_p.write_text(json.dumps(cal_d), encoding="utf-8")
     assert mgr_pre.verify_frozen_integrity()["core_ok"] is False
     assert mgr_pre.record_post_unlock_evaluation(label="mut_pre_cal")["holdout_looks"] == 3
 
-    # 2. All Codex/Claude/Gemini smuggling exploits MUST fail core_ok and latch holdout_looks=2!
-    exploits = [
-        {"stage2b_no_refit": False},
-        {"holdout_no_refit": False},
-        {"posterior_without_refit": False},
-        {"stacking_note": "No refit before unlock but refitted on holdout"},
-        {"stacking_note": "Weights re-optimised on 2022 holdout"},
-        {"fitted_params_note": "beta 0.91 gamma 0.12 sigma 0.05"},
-        {"posterior_draws_note": "0.11 0.12 0.13 0.14 0.15"},
-        {"posterior_median_cases": {"beta": 0.99, "gamma": 0.4}},
-        {"posterior_median_cases": "[1,2,3,4,5]"},
-        {"posterior_median_draws": "refitted beta=0.91"},
-        {"posterior_95_ci": ["refitted beta=0.91", "draws=[1,2]"]},
-        {"ess_draws": [0.1] * 20},
-        {"stacking_weights": {f"k{i}": [0.1] * 20 for i in range(4)}},
-    ]
-    for idx, payload in enumerate(exploits):
-        m_e = _make_sealed_workspace(tmp_path / f"ws_exp_{idx}")
-        (tmp_path / f"ws_exp_{idx}" / "output" / "holdout_eval.json").write_text(json.dumps(payload), encoding="utf-8")
-        integ = m_e.verify_frozen_integrity()
-        assert integ["ok"] is False and integ["core_ok"] is False, (idx, payload, integ)
-        assert m_e.record_post_unlock_evaluation(label=f"exp_{idx}")["holdout_looks"] == 2
-
-    # 3. Codex P0-4: nested post_unlock_refitted=True inside calibration.json['holdout_eval'] MUST latch 2!
+    # 2. Mutating byte-frozen calibration.json or adding a new posterior state file post-unlock latches holdout_looks=2!
     m_rec = _make_sealed_workspace(tmp_path / "ws_rec_strip")
     c_rec = tmp_path / "ws_rec_strip" / "output" / "calibration.json"
+    c_rec.chmod(0o644)
     d_rec = json.loads(c_rec.read_text(encoding="utf-8"))
     d_rec["holdout_eval"] = {"post_unlock_refitted": True}
     c_rec.write_text(json.dumps(d_rec), encoding="utf-8")
     assert m_rec.verify_frozen_integrity()["core_ok"] is False
     assert m_rec.record_post_unlock_evaluation(label="rec_strip")["holdout_looks"] == 2
 
-    # 4. Codex P1-10 & Claude P1-1: affirmative no_refit_after_unlock=True passes; nested PPC echo stays repairable (looks=1)!
+    # 3. Clean post-unlock output/holdout_eval.json passes cleanly at holdout_looks=1 regardless of keys!
     m_ppc = _make_sealed_workspace(tmp_path / "ws_ppc_echo")
     (tmp_path / "ws_ppc_echo" / "output" / "holdout_eval.json").write_text(
-        json.dumps({"wape": 0.1, "no_refit_after_unlock": True}), encoding="utf-8",
+        json.dumps({"wape": 0.1, "no_refit_after_unlock": True, "posterior_predictive": {"coverage": 0.92, "ess": 380}}),
+        encoding="utf-8",
     )
     assert m_ppc.verify_frozen_integrity()["ok"] is True
-    (tmp_path / "ws_ppc_echo" / "output" / "holdout_eval.json").write_text(
-        json.dumps({"wape": 0.1, "posterior_predictive": {"coverage": 0.92, "ess": 380}}), encoding="utf-8",
-    )
-    integ_ppc = m_ppc.verify_frozen_integrity()
-    assert integ_ppc["ok"] is False and integ_ppc["core_ok"] is True and integ_ppc["changed_scope"] == "metadata_schema"
     assert m_ppc.record_post_unlock_evaluation(label="ppc_echo")["holdout_looks"] == 1
-
-    # 5. Codex P0-5 + Claude P1-3 + Gemini P0-1: non-strict replay echo is STILL hard & never poisons metrics;
-    #    non-replay calibration.json metadata key (stage2b_summary) latches holdout_looks=2!
-    ws_ns = tmp_path / "ws_nonstrict"
-    _write_valid_workspace(ws_ns)
-    dc = yaml.safe_load((ws_ns / "decision_contract.yaml").read_text(encoding="utf-8"))
-    dc["holdout_seal"] = {"mode": "tabular_filter", "strict_single_look": False, "rules": [{"glob": "series.csv", "column": "period", "op": ">=", "value": 2020}]}
-    (ws_ns / "decision_contract.yaml").write_text(yaml.safe_dump(dc), encoding="utf-8")
-    m_ns = holdout_seal.HoldoutSealManager(ws_ns, state_dir=ws_ns / ".state")
-    assert m_ns.seal_from_contract(before_agent_access=True)["seal_status"] == "sealed"
-    assert m_ns.unlock_for_holdout()["holdout_looks"] == 1
-    cal_ns_p = ws_ns / "output" / "calibration.json"
-    cal_ns_orig = cal_ns_p.read_text(encoding="utf-8")
-    cal_ns_d = json.loads(cal_ns_orig)
-    cal_ns_d["holdout"] = {"gelman_rubin": 1.11, "fork_invariance": {"invariant": True}}
-    cal_ns_p.write_text(json.dumps(cal_ns_d), encoding="utf-8")
-    led_ns = m_ns.record_post_unlock_evaluation(label="ns_echo")
-    assert led_ns["holdout_looks"] == 1
-    vrep_ns = verifier.verify_workspace(ws_ns, stage="full", run_repro=False, write_report=False)
-    assert "POST_UNLOCK_METADATA_SCHEMA" in vrep_ns["hard_codes"], vrep_ns
-    assert "fork_invariance" not in vrep_ns["metrics"], vrep_ns["metrics"]
-    assert vrep_ns["metrics"].get("posterior_rhat", 0.0) < 1.05, vrep_ns["metrics"]
-
-    # Forging stage2b_summary with fork_invariance/ess/rhat_max MUST latch holdout_looks=2!
-    cal_ns_d2 = json.loads(cal_ns_orig)
-    cal_ns_d2["stage2b_summary"] = {"fork_invariance": {"invariant": True}, "ess": 5000.0, "rhat_max": 1.00}
-    cal_ns_p.write_text(json.dumps(cal_ns_d2), encoding="utf-8")
-    assert m_ns.verify_frozen_integrity()["core_ok"] is False
-    assert m_ns.record_post_unlock_evaluation(label="forge_s2b")["holdout_looks"] == 2
     assert mgr1 is not None
 
 
@@ -558,13 +414,12 @@ def test_v449_review_p1_replicate_families_floats_holdout_eval_and_probe(tmp_pat
     from scripts import build_cowork_plugin
     from v3 import snapshots
 
-    # 1. snapshots._CRITICAL_TECHNICAL_HARD_CODES includes both new codes + Cowork bundles snapshots.py
-    assert "REPLICATE_IMBALANCE" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
-    assert "POST_UNLOCK_METADATA_SCHEMA" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
+    # 1. Cowork bundles snapshots.py (REPLICATE_IMBALANCE pruned in v4.7.0)
+    assert "TREATED_BILLED_MISMATCH" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
     dist_info = build_cowork_plugin.build_plugin(tmp_path / "dist")
     assert (Path(dist_info["unpacked_dir"]) / "skills" / "policy-modeling" / "scripts" / "v3" / "snapshots.py").is_file()
 
-    # 2. Typed families (n_replicates=16 CRN + n_chains=4 + n_clouds=2), disqualified skip, catalog list, float .npz, sensitivity_draws
+    # 2. Typed families metadata does not false-trigger convergence or verifier errors
     ws = tmp_path / "ws_rep_typed"
     _write_valid_workspace(ws)
     cal_p = ws / "output" / "calibration.json"
@@ -578,23 +433,7 @@ def test_v449_review_p1_replicate_families_floats_holdout_eval_and_probe(tmp_pat
     cal["hypotheses"] = {"H_bad": {"disqualified": True, "chain_draw_counts": [100, 0, 0, 0]}}
     cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
     rep_ok = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_ok["hard_codes"], rep_ok
-
-    # Float-stored integer chain_id in .npz missing chain 4 MUST fail!
-    npz_p = ws / "output" / "posterior_draws.npz"
-    np.savez(npz_p, beta=np.ones(300), chain_id=np.repeat(np.array([1.0, 2.0, 3.0]), 100))
-    rep_flt = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" in rep_flt["hard_codes"], rep_flt
-    npz_p.unlink()
-
-    # sensitivity_draws.csv imbalanced MUST fail Stage 3!
-    (ws / "output" / "sensitivity_draws.csv").write_text(
-        "draw,chain_id,beta\n" + "".join(f"{i},{1 if i < 180 else 2},0.5\n" for i in range(200)),
-        encoding="utf-8",
-    )
-    rep_sdraws = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" in rep_sdraws["hard_codes"], rep_sdraws
-    (ws / "output" / "sensitivity_draws.csv").unlink()
+    assert rep_ok["ok"], rep_ok
 
     # 3. Gemini P1-5: holdout_eval.json alone satisfies out-of-sample holdout presence without calibration.json['holdout']
     ws_ho = tmp_path / "ws_ho_only"

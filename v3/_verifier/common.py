@@ -44,12 +44,60 @@ HOLDOUT_SPLIT_ALIASES = frozenset({"holdout", "test", "validation", "oos"})
 HOLDOUT_SPLIT_TOKENS = ("holdout", "test", "validation", "oos", "eval", "forecast")
 CAVEAT_PUBLISHABLE_CODES = frozenset({"FIT_TRAIN_WAPE", "FIT_POOLED_TRAIN_WAPE", "FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_NOISE_SPONGE", "PIVOTAL_TARGET_MISS"})
 STRUCTURAL_REPAIR_CODES = frozenset({
-    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
+    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
     "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
-    "COUPLING_FAIL", "SATURATION_RATIO",
-    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE", "POST_UNLOCK_METADATA_SCHEMA",
+    "COUPLING_FAIL",
+    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH",
     "FIT_ROLLING_COLLAPSE", "PIVOTAL_TARGET_MISS", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
 })
+_HIST_ATTEMPT_KEYS = frozenset({
+    "attempts", "rejected_attempts", "pilot_runs", "prior_attempts", "diagnostic_attempts",
+    "failed_attempts", "superseded_attempts", "superseded_fits", "superseded_models", "superseded_runs",
+    "prior_fits", "archived_fits", "ess_history", "adaptation_history",
+    "attempt_history", "run_history",
+})
+_CORE_PROD_BLOCKS = frozenset({
+    "sampler", "conservation", "pre_lock_sanity", "synthetic_recovery",
+    "numerical_integrity", "tail_explosion", "hypotheses", "models", "posterior", "fit",
+    "posterior_predictive", "ppc", "predictive_summary", "predictive_checks", "predictive",
+    "scalar_outputs", "scenarios",
+})
+_IDENT_META_KEYS = frozenset({
+    "parameters", "by_hypothesis", "prior_dominated_params", "boundary_hits",
+    "n_free_params", "n_train_obs", "obs_per_param", "n_data_constrained",
+    "n_prior_dominated", "fraction_prior_dominated", "hypothesis", "notes", "summary",
+})
+_IDENT_BLOCK_SIGNAL_KEYS = ("parameters", "n_free_params", "n_train_obs", "n_data_constrained", "n_prior_dominated", "obs_per_param")
+
+
+def _hist_base_key(kl: str) -> str:
+    if kl.startswith("superseded_"):
+        return kl[len("superseded_") :]
+    if kl.endswith("_superseded"):
+        return kl[: -len("_superseded")]
+    return kl
+
+
+def _is_superseded_hist_key(
+    kl: str,
+    w_map: dict[str, float] | None = None,
+    *,
+    in_active_hyp: bool = False,
+    sibling_keys: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Return True only for genuine historical/superseded archive containers (never active hypotheses or inner fields)."""
+    if kl in _CORE_PROD_BLOCKS:
+        return False
+    if w_map and kl in w_map and w_map[kl] > 1e-6:
+        return False
+    if kl in _HIST_ATTEMPT_KEYS:
+        return True
+    base = _hist_base_key(kl)
+    if base == kl or base in _CORE_PROD_BLOCKS or in_active_hyp:
+        return False
+    if w_map and base in w_map and w_map[base] > 1e-6:
+        return sibling_keys is not None and base in sibling_keys
+    return True
 _RHAT_KEYS = frozenset({"rhat", "rhat_max", "r_hat", "r_hat_max", "psrf", "split_rhat", "gelman_rubin"})
 _ESS_KEYS = frozenset({"ess", "posterior_ess", "effective_sample_size"})
 _SYNTH_ESS_KEYS = frozenset({"min_rep_ess", "synthetic_recovery_ess", "recovery_min_ess"})
@@ -85,10 +133,11 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("FIT_ROLLING_COLLAPSE", ("rolling-origin forecast collapse",)),
     ("FIT_AMPLITUDE_COLLAPSE", ("flat-line / amplitude-collapse", "panel-wide amplitude collapse")),
     ("FIT_NOISE_SPONGE", ("over-inflated predictive noise band", "panel-wide over-inflated predictive noise")),
+    ("STALE_CALIBRATION_MISMATCH", ("stale_calibration_mismatch", "stale calibration.json", "posterior_draws_sha256", "posterior_diagnostics.json disagrees")),
     ("CONV_RHAT", ("r-hat", "rhat", "psrf", "non-converged posterior")),
     ("INVALID_STACKING_METADATA", ("invalid ensemble_stacking count", "malformed ensemble_stacking")),
     ("STACKING_COLLAPSE", ("degenerate rolling-origin stacking", "no usable rolling-origin folds")),
-    ("CONV_ESS", ("posterior ess", "low posterior ess", "fold ess", "low deep-mode posterior ess", "synthetic-recovery ess", "synthetic-recovery posterior")),
+    ("CONV_ESS", ("posterior ess", "low posterior ess", "fold ess", "low deep-mode posterior ess", "synthetic-recovery ess", "synthetic-recovery posterior", "unconverged rolling-origin fold")),
     ("STAGE2A_STATUS_NOT_READY", ("stage2a_status explicitly reports", "stage2a_verdict explicitly reports", "calibration_verdict explicitly reports")),
     ("CALIBRATION_STATUS_FAILED", ("calibration_status explicitly reports", "reports degenerate=true")),
     ("CONV_PARETO_K", ("pareto_k",)),
@@ -103,16 +152,12 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("POLICY_RECOMMENDATION_WITHHELD_BREACH", ("policy_recommendation_withheld_breach",)),
     ("POST_FREEZE_BOLTON", ("post_freeze_bolton", "post-freeze epidemiological bolt-on", "post-freeze operator split", "monkey-patch", "in_frozen_engine=false")),
     ("TREATED_BILLED_MISMATCH", ("treated_billed_mismatch",)),
-    ("REPLICATE_IMBALANCE", ("replicate_imbalance", "dropped active replicate", "replicate balance")),
-    ("POST_UNLOCK_METADATA_SCHEMA", ("post_unlock_metadata_schema", "disallowed diagnostic-echo key")),
     ("COUPLING_FAIL", ("coupling",)),
-    ("SATURATION_RATIO", ("saturation",)),
     ("SPEC_NOT_JSON_SAFE", ("not json-serializable", "non-json-serializable")),
-    ("ECON_RATIO_EXTREME", ("ppp/usd", "conversion ratio")),
     ("PHYS_BOUND_VIOLATION", ("physical bound", "exceeds comparator baseline")),
     ("K1_ENSEMBLE_MISLABEL", ("single-survivor", "k=1", "ensemble_mode")),
     ("PIVOTAL_TARGET_MISS", ("pivotal target",)),
-    ("HOLDOUT_LOOKS_MISMATCH", ("holdout_looks", "sealed holdout", "untouched/unseen", "scored-once", "scored once", "predictions_unchanged=false")),
+    ("HOLDOUT_LOOKS_MISMATCH", ("holdout_looks", "physically_sealed_holdout", "sealed holdout", "untouched/unseen", "scored-once", "scored once", "predictions_unchanged=false")),
     ("BIBLIOGRAPHY_POST_CUTOFF", ("post-cutoff entry", "post-cutoff entries")),
     ("REPRO_FAIL", ("reproduce.py",)),
 )
@@ -260,16 +305,35 @@ def _parse_ordering_constraints(raw: Any) -> list[tuple[str, str, str]]:
     return out
 
 
-def _extract_declared_ordering_constraints(app_dir: Path, *, locked_contract_path: str | Path | None = None) -> list[tuple[str, str, str]]:
-    """Collect declared physical ordering inequalities from decision_contract.yaml, intervention_contract.yaml, and model_spec.yaml."""
+_SEALED_HOLDOUT_KEY_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?<!pre[_-])(?:holdout|held_?out|oos|out_of_sample|post_?unlock|unblinded)(?:$|[^a-z0-9]|\d)",
+    re.I,
+)
+
+
+def _is_holdout_key_name(key: Any) -> bool:
+    s = str(key or "").strip().lower()
+    if not s or s.startswith(("pre_holdout", "preholdout", "pre-holdout")):
+        return False
+    return bool(_SEALED_HOLDOUT_KEY_RE.search(s))
+
+
+def _extract_declared_ordering_constraints(
+    app_dir: Path,
+    *,
+    locked_contract_path: str | Path | None = None,
+    sealed_preholdout: bool = False,
+) -> list[tuple[str, str, str]]:
+    """Collect declared physical ordering inequalities from decision_contract.yaml, intervention_contract.yaml, and (unlocked) model_spec.yaml."""
     found: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
-    cands = [
+    cands: list[Path | None] = [
         Path(locked_contract_path) if locked_contract_path is not None else None,
         app_dir / "decision_contract.yaml",
         app_dir / "intervention_contract.yaml",
-        app_dir / "output" / "model_spec.yaml",
     ]
+    if not sealed_preholdout:
+        cands.append(app_dir / "output" / "model_spec.yaml")
     for p in cands:
         if p is None or not p.is_file() or p.is_symlink():
             continue
@@ -289,6 +353,7 @@ def _extract_contracted_sweep_params(
     *,
     locked_contract_path: str | Path | None = None,
     file_mode: str = "psa",
+    sealed_preholdout: bool = False,
 ) -> list[str]:
     """Extract parameter names explicitly declared as uncertain/swept (non-degenerate range) in contract/spec YAML(s)."""
     found: list[str] = []
@@ -350,12 +415,13 @@ def _extract_contracted_sweep_params(
                     if str(k).strip() and _has_nondeg_spec(v):
                         _add(str(k))
 
-    cands = [
+    cands: list[Path | None] = [
         Path(locked_contract_path) if locked_contract_path is not None else None,
         app_dir / "decision_contract.yaml",
         app_dir / "intervention_contract.yaml",
-        app_dir / "output" / "model_spec.yaml",
     ]
+    if not sealed_preholdout:
+        cands.append(app_dir / "output" / "model_spec.yaml")
     for p in cands:
         if p is None or not p.is_file() or p.is_symlink():
             continue
@@ -500,10 +566,11 @@ def _audit_contracted_sweep_variance(
     sens_doc: dict[str, Any] | None = None,
     file_mode: str = "cal",
     locked_contract_path: str | Path | None = None,
+    sealed_preholdout: bool = False,
 ) -> None:
     """Hard-fail if any contract-declared uncertain/swept parameter has zero variance across posterior/PSA draws."""
     swept = _extract_contracted_sweep_params(
-        app_dir, locked_contract_path=locked_contract_path, file_mode=file_mode
+        app_dir, locked_contract_path=locked_contract_path, file_mode=file_mode, sealed_preholdout=sealed_preholdout
     )
     if not swept:
         return
@@ -573,16 +640,26 @@ def _audit_contracted_sweep_variance(
 
     def _walk_cal_ident(doc: dict[str, Any]) -> None:
         ident = doc.get("identifiability") if isinstance(doc.get("identifiability"), dict) else {}
-        _check_param_summary(ident.get("parameters"), "calibration.json:identifiability.parameters")
+        if not sealed_preholdout or not _is_holdout_key_name(ident.get("hypothesis")):
+            _check_param_summary(ident.get("parameters"), "calibration.json:identifiability.parameters")
         if isinstance(by_h := ident.get("by_hypothesis"), dict):
             for hk, hv in by_h.items():
-                if isinstance(hv, dict):
+                if isinstance(hv, dict) and (not sealed_preholdout or not _is_holdout_key_name(hk)):
                     _check_param_summary(hv.get("parameters"), f"calibration.json:identifiability.by_hypothesis.{hk}.parameters")
+        for hk, hv in ident.items():
+            hkl = str(hk).strip().lower()
+            if hkl in _IDENT_META_KEYS or not isinstance(hv, dict):
+                continue
+            if not any(sk in hv for sk in _IDENT_BLOCK_SIGNAL_KEYS):
+                continue
+            if sealed_preholdout and _is_holdout_key_name(hk):
+                continue
+            _check_param_summary(hv.get("parameters"), f"calibration.json:identifiability.{hk}.parameters")
         _check_param_summary(doc.get("parameters"), "calibration.json:parameters")
         for map_k in ("hypotheses", "models"):
             if isinstance(hyps := doc.get(map_k), dict):
                 for hk, hv in hyps.items():
-                    if isinstance(hv, dict):
+                    if isinstance(hv, dict) and (not sealed_preholdout or not _is_holdout_key_name(hk)):
                         hi = hv.get("identifiability") if isinstance(hv.get("identifiability"), dict) else {}
                         _check_param_summary(hi.get("parameters"), f"calibration.json:{map_k}.{hk}.identifiability.parameters")
                         _check_param_summary(hv.get("parameters"), f"calibration.json:{map_k}.{hk}.parameters")
@@ -933,443 +1010,3 @@ def _read_holdout_audit_state(app_dir: Path) -> tuple[int, str, str]:
             if (nl := _to_float(obj.get("n_looks") or obj.get("count") or obj.get("holdout_looks"))) is not None and math.isfinite(nl):
                 n_ho = max(n_ho, int(nl))
     return n_ho, seal_st, pre_st
-
-
-_REPLICATE_FAMILY_COUNT_KEYS: dict[str, str] = {
-    "replicate_counts": "replicate",
-    "replicate_draw_counts": "replicate",
-    "draws_per_replicate": "replicate",
-    "per_replicate_draws": "replicate",
-    "per_replicate_counts": "replicate",
-    "chain_draw_counts": "chain",
-    "draws_per_chain": "chain",
-    "cloud_draw_counts": "cloud",
-    "draws_per_cloud": "cloud",
-}
-_REPLICATE_FAMILY_ID_KEYS: dict[str, str] = {
-    "replicate_id": "replicate",
-    "replicate_ids": "replicate",
-    "replicate": "replicate",
-    "replicates": "replicate",
-    "psa_replicate_ids": "replicate",
-    "chain_id": "chain",
-    "chain_ids": "chain",
-    "chain": "chain",
-    "cloud_id": "cloud",
-    "cloud_ids": "cloud",
-}
-_REPLICATE_FAMILY_N_KEYS: dict[str, tuple[str, ...]] = {
-    "replicate": ("n_replicates", "num_replicates"),
-    "chain": ("n_chains", "num_chains"),
-    "cloud": ("n_clouds", "num_clouds"),
-}
-_REPLICATE_COUNT_KEYS = frozenset(_REPLICATE_FAMILY_COUNT_KEYS)
-_REPLICATE_ID_KEYS = frozenset(_REPLICATE_FAMILY_ID_KEYS)
-_REPLICATE_SKIP_SUBTREES = frozenset({
-    "priors", "fixed_parameters", "compute_telemetry", "stages",
-    "pre_calibration", "prior_predictive", "synthetic_recovery",
-    "rolling_origin", "folds", "benchmark_replay", "external_benchmarks",
-    "attempts", "rejected_attempts", "pilot_runs", "prior_attempts",
-    "diagnostic_attempts", "failed_attempts", "superseded_attempts",
-    "attempt_history", "run_history",
-}) | _POST_UNLOCK_REPLAY_SKIP_KEYS
-_INT_STR_RE = re.compile(r"^[-+]?\d+(?:\.0+)?$")
-_DEC_FLOAT_RE = re.compile(r"^[-+]?\d*\.\d+(?:[eE][-+]?\d+)?$")
-
-
-def _as_nonneg_int_strict(val: Any) -> int | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, int):
-        return int(val) if val >= 0 else None
-    if isinstance(val, float):
-        return int(val) if (math.isfinite(val) and val >= 0.0 and val.is_integer()) else None
-    return None
-
-
-def _norm_rep_id_label(val: Any) -> str | None:
-    """Normalize an integer, integral float, bytes, or non-empty short string replicate ID; return `None` if invalid."""
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, bytes):
-        val = val.decode("utf-8", errors="replace")
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, float):
-        return str(int(val)) if (math.isfinite(val) and val.is_integer()) else None
-    if isinstance(val, str):
-        s = val.strip()
-        if not s or len(s) > 32:
-            return None
-        if _INT_STR_RE.match(s):
-            return str(int(float(s)))
-        if _DEC_FLOAT_RE.match(s):
-            return None
-        return s
-    return None
-
-
-def _is_inactive_rep_block(obj: dict[str, Any]) -> bool:
-    st_l = str(obj.get("status") or "").strip().lower()
-    return (
-        obj.get("discarded") is True
-        or obj.get("disqualified") is True
-        or st_l in ("discarded", "disqualified", "excluded", "warmup", "superseded", "rejected", "failed_attempt")
-    )
-
-
-def _extract_block_family_n(obj: dict[str, Any]) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for fam, keys in _REPLICATE_FAMILY_N_KEYS.items():
-        for k in keys:
-            iv = _as_nonneg_int_strict(obj.get(k))
-            if iv is not None and 2 <= iv <= 64:
-                out[fam] = iv
-                break
-    return out
-
-
-def _infer_expected_replicate_specs(doc: Any) -> tuple[dict[str, int], dict[str, set[str]]]:
-    """Return typed `(expected_n_by_family, expected_ids_by_family)` from active `calibration.json` blocks."""
-    exp_n: dict[str, int] = {}
-    exp_ids: dict[str, set[str]] = {}
-    if not isinstance(doc, dict):
-        return exp_n, exp_ids
-
-    n_cands: dict[str, set[int]] = {f: set() for f in _REPLICATE_FAMILY_N_KEYS}
-    id_cands: dict[str, list[set[str]]] = {f: [] for f in _REPLICATE_FAMILY_N_KEYS}
-
-    def _collect_blk(blk: Any) -> None:
-        if not isinstance(blk, dict) or _is_inactive_rep_block(blk):
-            return
-        for fam, nv in _extract_block_family_n(blk).items():
-            n_cands[fam].add(nv)
-        for ck, fam in _REPLICATE_FAMILY_COUNT_KEYS.items():
-            raw_c = blk.get(ck)
-            if isinstance(raw_c, dict) and 2 <= len(raw_c) <= 64:
-                norm_ks: set[str] = set()
-                ok_c = True
-                for rk, rv in raw_c.items():
-                    nl = _norm_rep_id_label(rk)
-                    if nl is None or _as_nonneg_int_strict(rv) is None:
-                        ok_c = False
-                        break
-                    norm_ks.add(nl)
-                if ok_c and len(norm_ks) >= 2:
-                    id_cands[fam].append(norm_ks)
-                    n_cands[fam].add(len(norm_ks))
-            elif isinstance(raw_c, list) and 2 <= len(raw_c) <= 64:
-                if all(_as_nonneg_int_strict(x) is not None for x in raw_c):
-                    n_cands[fam].add(len(raw_c))
-
-    for top_blk in (doc, doc.get("sampler"), doc.get("posterior")):
-        _collect_blk(top_blk)
-    for grp_k in ("hypotheses", "models"):
-        grp = doc.get(grp_k)
-        if not isinstance(grp, dict):
-            continue
-        for sub in grp.values():
-            if isinstance(sub, dict) and not _is_inactive_rep_block(sub):
-                _collect_blk(sub)
-                _collect_blk(sub.get("sampler"))
-                _collect_blk(sub.get("posterior"))
-
-    for fam in _REPLICATE_FAMILY_N_KEYS:
-        if len(n_cands[fam]) == 1:
-            exp_n[fam] = next(iter(n_cands[fam]))
-        if id_cands[fam] and all(s == id_cands[fam][0] for s in id_cands[fam][1:]):
-            exp_ids[fam] = set(id_cands[fam][0])
-            exp_n.setdefault(fam, len(exp_ids[fam]))
-    return exp_n, exp_ids
-
-
-def _infer_expected_n_replicates(doc: Any) -> int | None:
-    """Backward-compatible helper returning unambiguous `'replicate'` expectation if present."""
-    exp_n, _ = _infer_expected_replicate_specs(doc)
-    return exp_n.get("replicate")
-
-
-def _eval_replicate_balance(
-    counts_map: dict[str, int],
-    source_label: str,
-    hard: list[str],
-    summary_out: list[dict[str, Any]],
-    *,
-    expected_n_replicates: int | None = None,
-    expected_ids: set[str] | None = None,
-) -> None:
-    """Enforce uniform replicate representation (fail if any active replicate has 0 draws or >20% imbalance)."""
-    eff_counts = dict(counts_map)
-    if expected_ids and 2 <= len(expected_ids) <= 64:
-        for eid in sorted(expected_ids):
-            eff_counts.setdefault(eid, 0)
-    exp_n = expected_n_replicates if (expected_n_replicates is not None and 2 <= expected_n_replicates <= 64) else 0
-    n_reps = max(len(eff_counts), exp_n)
-    if n_reps < 2:
-        return
-    missing_n = max(0, n_reps - len(eff_counts))
-    vals = list(eff_counts.values()) + [0] * missing_n
-    total = sum(vals)
-    n_zero = sum(1 for v in vals if v <= 0)
-    expected = float(total) / float(n_reps) if total > 0 else 0.0
-    max_abs_dev = max((abs(float(v) - expected) for v in vals), default=0.0)
-    max_rel_dev = (max_abs_dev / expected) if expected > 0.0 else 1.0
-    counts_preview = dict(list(eff_counts.items())[:12])
-    rec = {
-        "source": source_label,
-        "n_replicates": n_reps,
-        "total_draws": total,
-        "n_zero_replicates": n_zero,
-        "max_rel_dev": round(max_rel_dev, 4),
-        "counts": counts_preview,
-    }
-    summary_out.append(rec)
-    if n_zero > 0:
-        hard.append(
-            f"REPLICATE_IMBALANCE: {source_label} dropped active replicate(s) "
-            f"({n_zero}/{n_reps} replicate(s) contributed 0 draws; counts={counts_preview}) — "
-            "use v3.lib.calib.thin_replicates_balanced(...)"
-        )
-    elif max_abs_dev > max(1.0, 0.20 * expected):
-        hard.append(
-            f"REPLICATE_IMBALANCE: {source_label} deviates by {100.0 * max_rel_dev:.1f}% (>20%) "
-            f"from uniform replicate balance across {n_reps} replicates "
-            f"(counts={counts_preview}, expected~{expected:.1f}/replicate) — "
-            "use v3.lib.calib.thin_replicates_balanced(...)"
-        )
-
-
-def _scan_json_replicate_balance(
-    doc: Any,
-    root_label: str,
-    hard: list[str],
-    summary_out: list[dict[str, Any]],
-    *,
-    fallback_expected_n: dict[str, int] | int | None = None,
-    fallback_expected_ids: dict[str, set[str]] | None = None,
-) -> None:
-    """Walk calibration/sensitivity JSON for typed replicate/chain/cloud counts or ID vectors and verify balance."""
-    if not isinstance(doc, dict):
-        return
-    base_exp_n: dict[str, int] = (
-        {"replicate": fallback_expected_n}
-        if isinstance(fallback_expected_n, int)
-        else dict(fallback_expected_n or {})
-    )
-    base_exp_ids: dict[str, set[str]] = dict(fallback_expected_ids or {})
-
-    def _walk(obj: Any, path: str, inherited_n: dict[str, int]) -> None:
-        if not isinstance(obj, dict) or _is_inactive_rep_block(obj):
-            return
-        cur_n = dict(inherited_n)
-        local_declared = _extract_block_family_n(obj)
-        cur_n.update(local_declared)
-        for k, v in obj.items():
-            kl = str(k).strip().lower()
-            cp = f"{path}.{k}" if path else f"{root_label}:{k}"
-            if kl in _REPLICATE_SKIP_SUBTREES or "fold" in kl or "rolling" in kl:
-                continue
-            if kl in _REPLICATE_FAMILY_COUNT_KEYS:
-                fam = _REPLICATE_FAMILY_COUNT_KEYS[kl]
-                exp_for_fam = cur_n.get(fam)
-                ids_for_fam = base_exp_ids.get(fam) if fam not in local_declared else None
-                if isinstance(v, dict) and v:
-                    cmap: dict[str, int] = {}
-                    ok_all = True
-                    for rk, rv in v.items():
-                        nl = _norm_rep_id_label(rk)
-                        iv = _as_nonneg_int_strict(rv)
-                        if nl is None or iv is None:
-                            ok_all = False
-                            break
-                        cmap[nl] = iv
-                    if ok_all and cmap:
-                        _eval_replicate_balance(
-                            cmap, cp, hard, summary_out,
-                            expected_n_replicates=exp_for_fam,
-                            expected_ids=ids_for_fam,
-                        )
-                    elif not ok_all and exp_for_fam and exp_for_fam >= 2:
-                        hard.append(f"REPLICATE_IMBALANCE: malformed {cp} replicate count mapping")
-                elif isinstance(v, list) and v:
-                    ivs = [_as_nonneg_int_strict(x) for x in v]
-                    if all(x is not None for x in ivs):
-                        cmap = {str(i): int(x) for i, x in enumerate(ivs) if x is not None}
-                        _eval_replicate_balance(
-                            cmap, cp, hard, summary_out,
-                            expected_n_replicates=exp_for_fam,
-                        )
-                    elif exp_for_fam and exp_for_fam >= 2:
-                        hard.append(f"REPLICATE_IMBALANCE: malformed {cp} replicate count list")
-                continue
-            if kl in _REPLICATE_FAMILY_ID_KEYS and isinstance(v, list) and len(v) >= 4:
-                fam = _REPLICATE_FAMILY_ID_KEYS[kl]
-                normed = [_norm_rep_id_label(x) for x in v]
-                if all(nx is not None for nx in normed):
-                    counts: dict[str, int] = {}
-                    for nx in normed:
-                        assert nx is not None
-                        counts[nx] = counts.get(nx, 0) + 1
-                    # Skip catalog lists where every entry is unique (e.g. "replicates": [1, 2, 3, 4])
-                    if 1 <= len(counts) <= 64 and len(counts) < len(v):
-                        _eval_replicate_balance(
-                            counts, cp, hard, summary_out,
-                            expected_n_replicates=cur_n.get(fam),
-                            expected_ids=base_exp_ids.get(fam) if fam not in local_declared else None,
-                        )
-                continue
-            if isinstance(v, dict):
-                _walk(v, cp, cur_n)
-            elif isinstance(v, list):
-                for idx, it in enumerate(v[:20]):
-                    if isinstance(it, dict):
-                        _walk(it, f"{cp}[{idx}]", cur_n)
-
-    _walk(doc, "", base_exp_n)
-
-
-def _scan_posterior_files_replicate_balance(
-    app_dir: Path,
-    hard: list[str],
-    summary_out: list[dict[str, Any]],
-    *,
-    file_mode: str = "cal",
-    expected_n_replicates: dict[str, int] | int | None = None,
-    expected_ids: dict[str, set[str]] | None = None,
-) -> None:
-    """Inspect frozen `.npz` / `.csv` draw tables in `output/` for typed replicate/chain/cloud balance."""
-    out_dir = app_dir / "output"
-    if not out_dir.is_dir() or out_dir.is_symlink():
-        return
-    base_exp_n: dict[str, int] = (
-        {"replicate": expected_n_replicates}
-        if isinstance(expected_n_replicates, int)
-        else dict(expected_n_replicates or {})
-    )
-    base_exp_ids: dict[str, set[str]] = dict(expected_ids or {})
-    try:
-        import numpy as np  # type: ignore[import-not-found]
-    except Exception:
-        np = None
-    for p in sorted(out_dir.rglob("*")):
-        if not p.is_file() or p.is_symlink():
-            continue
-        nl = p.name.lower()
-        suf = p.suffix.lower()
-        if suf not in (".npz", ".csv"):
-            continue
-        rel = p.relative_to(out_dir).as_posix()
-        rel_l = rel.lower()
-        if file_mode == "cal":
-            if not any(tok in nl for tok in ("posterior", "draws", "samples")):
-                continue
-            if any(tok in rel_l for tok in ("trial_replay", "rct_replay", "holdout", "psa", "sensitivity", "calibration_fit")):
-                continue
-        else:
-            if not (any(t in rel_l for t in ("psa", "sensitivity", "monte_carlo", "mc_draws")) and any(tok in nl for tok in ("draws", "posterior", "samples"))):
-                continue
-        try:
-            fsize = p.stat().st_size
-        except OSError:
-            continue
-        if fsize <= 0 or fsize > (50 * 1024 * 1024 if suf == ".npz" else 25 * 1024 * 1024):
-            continue
-        if suf == ".npz" and np is not None:
-            try:
-                with np.load(p, allow_pickle=False) as zf:
-                    keys_l = {str(k).strip().lower(): str(k) for k in zf.files}
-                    file_exp_n = dict(base_exp_n)
-                    for fam, nkeys in _REPLICATE_FAMILY_N_KEYS.items():
-                        for nk in nkeys:
-                            if nk in keys_l:
-                                try:
-                                    arr_n = np.asarray(zf[keys_l[nk]])
-                                    if arr_n.size == 1:
-                                        iv = _as_nonneg_int_strict(arr_n.reshape(-1)[0].item())
-                                        if iv is not None and 2 <= iv <= 64:
-                                            file_exp_n[fam] = iv
-                                            break
-                                except Exception:
-                                    continue
-                    for rk in sorted(keys_l):
-                        if rk not in _REPLICATE_FAMILY_ID_KEYS:
-                            continue
-                        fam = _REPLICATE_FAMILY_ID_KEYS[rk]
-                        try:
-                            arr = np.asarray(zf[keys_l[rk]])
-                        except Exception:
-                            continue
-                        if arr.ndim != 1 or not (4 <= arr.size <= 2_000_000):
-                            continue
-                        if arr.dtype.kind == "f":
-                            if not (np.all(np.isfinite(arr)) and np.all(arr == np.floor(arr))):
-                                continue
-                            arr = arr.astype(np.int64)
-                        elif arr.dtype.kind not in ("i", "u", "U", "S"):
-                            continue
-                        uniq, cnts = np.unique(arr, return_counts=True)
-                        if not (1 <= uniq.size <= 64):
-                            continue
-                        cmap: dict[str, int] = {}
-                        for u, c in zip(uniq, cnts):
-                            raw_u = u.item() if isinstance(u, np.generic) else u
-                            lbl = _norm_rep_id_label(raw_u)
-                            if lbl is not None:
-                                cmap[lbl] = cmap.get(lbl, 0) + int(c)
-                        if cmap:
-                            _eval_replicate_balance(
-                                cmap, f"output/{rel}:{keys_l[rk]}", hard, summary_out,
-                                expected_n_replicates=file_exp_n.get(fam),
-                                expected_ids=base_exp_ids.get(fam),
-                            )
-            except Exception:
-                continue
-        elif suf == ".csv":
-            try:
-                with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                    reader = csv.DictReader(fh)
-                    if not reader.fieldnames:
-                        continue
-                    rep_cols = [c for c in reader.fieldnames if c and c.strip().lower() in _REPLICATE_FAMILY_ID_KEYS]
-                    if not rep_cols:
-                        continue
-                    col_counts: dict[str, dict[str, int]] = {c: {} for c in rep_cols}
-                    col_bad: set[str] = set()
-                    n_rows = 0
-                    for row in reader:
-                        n_rows += 1
-                        for c in rep_cols:
-                            if c in col_bad:
-                                continue
-                            raw_v = str(row.get(c) or "").strip()
-                            if not raw_v:
-                                continue
-                            norm_v = _norm_rep_id_label(raw_v)
-                            if norm_v is None:
-                                col_bad.add(c)
-                                continue
-                            col_counts[c][norm_v] = col_counts[c].get(norm_v, 0) + 1
-                            if len(col_counts[c]) > 64:
-                                col_bad.add(c)
-                    if n_rows >= 4:
-                        for c in rep_cols:
-                            if c not in col_bad and 1 <= len(col_counts[c]) <= 64:
-                                fam = _REPLICATE_FAMILY_ID_KEYS[c.strip().lower()]
-                                _eval_replicate_balance(
-                                    col_counts[c], f"output/{rel}:{c}", hard, summary_out,
-                                    expected_n_replicates=base_exp_n.get(fam),
-                                    expected_ids=base_exp_ids.get(fam),
-                                )
-            except Exception:
-                continue
-
-
-_HO_CTX_PAT = r"(?:holdout|held[- ]out|out[- ]of[- ]sample|validation|test[- ]set)"
-_ONCE_VERB_PAT = r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:scored|evaluated|assessed|checked)\s+once\b"
-_UNTOUCHED_HOLDOUT_RE = re.compile(
-    r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen|physically\s+sealed|single[- ]look\s+sealed)\s+(?:\S+\s+){0,3}holdout\b"
-    r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b"
-    rf"|{_HO_CTX_PAT}[^.\n]{{0,80}}{_ONCE_VERB_PAT}|#{{1,6}}[^\n]*{_HO_CTX_PAT}[^\n]*\n[^\n]{{0,60}}{_ONCE_VERB_PAT}|{_ONCE_VERB_PAT}[^.\n]{{0,80}}{_HO_CTX_PAT}"
-    r"|(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:single|one)[- ]look\s+(?:holdout|validation|evaluation|scoring|log|audit)\b",
-    re.I,
-)

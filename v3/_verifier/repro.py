@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
+import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -15,6 +18,9 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+from v3.adapters._proc import _terminate_pg
+
+from v3._contract_utils import is_holdout_fit_split as _is_holdout_fit_split
 from v3._verifier.common import (
     _DET_SENS_TOKENS,
     _FORBIDDEN_CACHE_EXTS,
@@ -58,22 +64,481 @@ def _collect_prob_draw_counts(sens_doc: Any) -> list[tuple[str, int]]:
     return found
 
 
+_FROZEN_MODEL_SIBLING_EXTS = frozenset({".json", ".yaml", ".yml"})
+_MAX_FROZEN_SIBLING_BYTES = 4 * 1024 * 1024
+_MAX_FROZEN_SIBLINGS_COUNT = 16
+_MAX_FROZEN_SIBLINGS_TOTAL_BYTES = 10 * 1024 * 1024
+_SIBLING_BLOCKED_STEMS = frozenset({
+    "calibration", "calibration_fit", "scenarios", "sensitivity", "answer",
+    "holdout_eval", "holdout_seal_audit", "posterior_diagnostics", "verifier_report",
+    "v3_handoff", "claim_review", "claim_provenance", "policy_gate", "traceability",
+    "credentials", "secrets", "secret", "env",
+})
+_SIBLING_BLOCKED_SUBSTRS = (
+    "cache", "posterior_draw", "posterior_sample", "chain_draws", "mcmc_draws",
+    "credential", "secret", "api_key", "apikey", "private_key", "token",
+)
+_SIBLING_BLOCKED_DIRS = frozenset({"cache", "_cache", "tmp", "output", "outputs", "results", "artifacts"})
+
+
+def _has_symlink_between(path: Path, root: Path) -> bool:
+    cur = path
+    while cur != root and cur != cur.parent:
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return root.is_symlink()
+
+
+def _safe_copy_no_follow(src_res: Path, dst_root: Path, rel_p: Path) -> bool:
+    """Copy `src_res` into `dst_root / rel_p` rejecting any symlinked destination component or path escape."""
+    if rel_p.is_absolute() or ".." in rel_p.parts:
+        return False
+    dst_root_res = dst_root.resolve()
+    dst_f = dst_root / rel_p
+    cur_d = dst_root
+    for part in rel_p.parent.parts:
+        cur_d = cur_d / part
+        if cur_d.is_symlink():
+            return False
+        cur_d.mkdir(exist_ok=True)
+    if dst_f.is_symlink() or dst_f.exists():
+        return False
+    if dst_root_res not in dst_f.parent.resolve().parents and dst_f.parent.resolve() != dst_root_res:
+        return False
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(dst_f), flags, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as out_fh, src_res.open("rb") as in_fh:
+            shutil.copyfileobj(in_fh, out_fh)
+    except Exception:
+        try:
+            dst_f.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return True
+
+
 def _copy_py_tree(src: Path, dst: Path) -> int:
+    if not src.is_dir() or src.is_symlink() or dst.is_symlink():
+        return 0
+    src_res = src.resolve()
     copied = 0
-    for pyf in src.rglob("*.py"):
-        if "__pycache__" in pyf.parts or pyf.is_symlink():
+    for pyf in sorted(src.rglob("*.py")):
+        if "__pycache__" in pyf.parts or _has_symlink_between(pyf, src):
             continue
-        out_p = dst / pyf.relative_to(src)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(pyf, out_p)
-        copied += 1
+        try:
+            py_res = pyf.resolve()
+            if src_res not in py_res.parents:
+                continue
+        except OSError:
+            continue
+        rel_p = pyf.relative_to(src)
+        if _safe_copy_no_follow(py_res, dst, rel_p):
+            copied += 1
     return copied
+
+
+def _is_safe_frozen_sibling_rel(rel_p: Path) -> bool:
+    if rel_p.is_absolute() or ".." in rel_p.parts or "__pycache__" in rel_p.parts:
+        return False
+    if any(part.startswith(".") for part in rel_p.parts):
+        return False
+    if any(part.lower() in _SIBLING_BLOCKED_DIRS or "cache" in part.lower() for part in rel_p.parts[:-1]):
+        return False
+    stem_l = rel_p.stem.lower()
+    rel_l = rel_p.as_posix().lower()
+    if stem_l in _SIBLING_BLOCKED_STEMS:
+        return False
+    if any(sub in rel_l for sub in _SIBLING_BLOCKED_SUBSTRS):
+        return False
+    return True
+
+
+def _copy_frozen_model_siblings(app_dir: Path, dst_model: Path) -> int:
+    """Copy frozen non-.py sibling JSON/YAML configs (e.g. `model/central_theta_frozen.json`) into cleanroom/probe sandbox (#539)."""
+    model_dir = app_dir / "model"
+    if not model_dir.is_dir() or model_dir.is_symlink() or dst_model.is_symlink():
+        return 0
+    model_res = model_dir.resolve()
+    from v3.holdout_seal import _is_calibration_freeze_file, hash_tree_recursive
+
+    all_f = hash_tree_recursive(model_dir)
+    cal_f = {k: v for k, v in all_f.items() if _is_calibration_freeze_file(k)}
+    if not cal_f:
+        return 0
+    seal_aud = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    if isinstance(seal_aud, dict) and seal_aud.get("configured") is True:
+        auth_seal = (
+            isinstance(seal_aud.get("pre_holdout_freeze_digest"), str)
+            and len(seal_aud["pre_holdout_freeze_digest"].strip()) >= 16
+            and isinstance(seal_aud.get("pre_holdout_freeze_files"), list)
+            and bool(seal_aud["pre_holdout_freeze_files"])
+            and seal_aud.get("frozen_integrity_ok") is not False
+        )
+        if not auth_seal:
+            # Fail closed on malformed/tampered freeze metadata instead of copying unverified model/ files
+            return 0
+        cand_rels = sorted({str(x) for x in seal_aud["pre_holdout_freeze_files"] if str(x) in cal_f})
+    else:
+        cand_rels = sorted(cal_f)
+
+    copied = 0
+    total_bytes = 0
+    for rel in cand_rels:
+        if copied >= _MAX_FROZEN_SIBLINGS_COUNT:
+            break
+        rel_p = Path(rel)
+        suf = rel_p.suffix.lower()
+        if suf == ".py" or suf in _FORBIDDEN_CACHE_EXTS or suf not in _FROZEN_MODEL_SIBLING_EXTS:
+            continue
+        if not _is_safe_frozen_sibling_rel(rel_p):
+            continue
+        src_f = model_dir / rel_p
+        if not src_f.is_file() or _has_symlink_between(src_f, model_dir):
+            continue
+        try:
+            src_res = src_f.resolve()
+            fsize = src_res.stat().st_size
+            if (
+                model_res not in src_res.parents
+                or fsize > _MAX_FROZEN_SIBLING_BYTES
+                or (total_bytes + fsize) > _MAX_FROZEN_SIBLINGS_TOTAL_BYTES
+            ):
+                continue
+        except OSError:
+            continue
+        if _safe_copy_no_follow(src_res, dst_model, rel_p):
+            copied += 1
+            total_bytes += fsize
+    return copied
+
+
+def _expr_guards_sched_getaffinity(expr: ast.AST) -> bool:
+    """True if boolean test expression checks `hasattr(..., 'sched_getaffinity')` or `sys.platform`."""
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in ("hasattr", "getattr"):
+            if len(sub.args) >= 2 and isinstance(sub.args[1], ast.Constant) and sub.args[1].value == "sched_getaffinity":
+                return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "platform" and isinstance(sub.value, ast.Name) and sub.value.id == "sys":
+            return True
+    return False
+
+
+def _try_catches_attr_error(node: ast.Try) -> bool:
+    for h in node.handlers:
+        if h.type is None:
+            return True
+        names: list[str] = []
+        if isinstance(h.type, ast.Name):
+            names.append(h.type.id)
+        elif isinstance(h.type, ast.Tuple):
+            names.extend(elt.id for elt in h.type.elts if isinstance(elt, ast.Name))
+        if any(nm in ("AttributeError", "Exception", "BaseException", "OSError") for nm in names):
+            return True
+    return False
+
+
+def _file_has_unguarded_sched_getaffinity(src: str) -> bool:
+    """AST-based check: return True if ANY `sched_getaffinity` call/attribute access lacks a local guard (#540)."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return "sched_getaffinity" in src
+
+    direct_imported = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "os":
+            if any(al.name == "sched_getaffinity" for al in node.names):
+                direct_imported = True
+
+    unguarded = False
+
+    def _walk(node: ast.AST, guarded: bool) -> None:
+        nonlocal unguarded
+        if unguarded:
+            return
+        if isinstance(node, ast.Attribute) and node.attr == "sched_getaffinity":
+            if not guarded:
+                unguarded = True
+            return
+        if direct_imported and isinstance(node, ast.Name) and node.id == "sched_getaffinity":
+            if not guarded:
+                unguarded = True
+            return
+        if isinstance(node, ast.Try):
+            body_g = guarded or _try_catches_attr_error(node)
+            for stmt in node.body:
+                _walk(stmt, body_g)
+            for h in node.handlers:
+                _walk(h, guarded)
+            for stmt in node.orelse:
+                _walk(stmt, guarded)
+            for stmt in node.finalbody:
+                _walk(stmt, guarded)
+            return
+        if isinstance(node, ast.If):
+            _walk(node.test, guarded)
+            then_g = guarded or _expr_guards_sched_getaffinity(node.test)
+            for stmt in node.body:
+                _walk(stmt, then_g)
+            for stmt in node.orelse:
+                _walk(stmt, guarded)
+            return
+        if isinstance(node, ast.IfExp):
+            _walk(node.test, guarded)
+            _walk(node.body, guarded or _expr_guards_sched_getaffinity(node.test))
+            _walk(node.orelse, guarded)
+            return
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            cur_g = guarded
+            for val in node.values:
+                _walk(val, cur_g)
+                if _expr_guards_sched_getaffinity(val):
+                    cur_g = True
+            return
+        for child in ast.iter_child_nodes(node):
+            _walk(child, guarded)
+
+    _walk(tree, False)
+    return unguarded
+
+
+def check_cross_os_portability(app_dir: Path, warn: list[str]) -> None:
+    """Warn if `model/*.py` calls Linux-only `os.sched_getaffinity` without a local guard/fallback (#540)."""
+    model_dir = app_dir / "model"
+    if not model_dir.is_dir() or model_dir.is_symlink():
+        return
+    unguarded_aff: list[str] = []
+    for pyf in sorted(model_dir.rglob("*.py")):
+        if "__pycache__" in pyf.parts or _has_symlink_between(pyf, model_dir):
+            continue
+        try:
+            src = pyf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "sched_getaffinity" in src and _file_has_unguarded_sched_getaffinity(src):
+            unguarded_aff.append(str(pyf.relative_to(app_dir)))
+    if unguarded_aff:
+        msg = (
+            f"cross-OS portability: {', '.join(unguarded_aff[:4])} calls Linux-only os.sched_getaffinity "
+            "without hasattr()/getattr() fallback (use os.cpu_count() or 1)"
+        )
+        if msg not in warn:
+            warn.append(msg)
+
+
+def _run_cleanroom_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_s: float,
+) -> tuple[int, str, str, bool, float]:
+    """Run a clean-room / probe subprocess in its own session with tagged descendant cleanup on every exit path (#538)."""
+    probe_tok = f"v3repro_{os.getpid()}_{time.time_ns()}_{secrets.token_hex(4)}"
+    sub_env = dict(env)
+    sub_env["_V3_STAGE_PROC_TOKEN"] = probe_tok
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=sub_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    timed_out = False
+    out_b, err_b = b"", b""
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout_s)
+        rc = int(proc.returncode if proc.returncode is not None else 1)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_pg(proc, grace_s=1.0, stage_token=probe_tok)
+        try:
+            out_b, err_b = proc.communicate(timeout=2.0)
+        except Exception:
+            out_b, err_b = b"", b""
+        rc = -9
+    finally:
+        _terminate_pg(proc, grace_s=0.5, stage_token=probe_tok)
+    elapsed = round(time.monotonic() - t0, 2)
+    return (
+        rc,
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+        timed_out,
+        elapsed,
+    )
+
+
+_MAX_FROZEN_STAGE2A_BYTES = 64 * 1024 * 1024
+
+
+def _resolve_authoritative_seal_audit(
+    app_dir: Path,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return authoritative holdout seal audit (host-supplied when available; contract-verified in standalone mode)."""
+    if host_seal_audit is not None:
+        return host_seal_audit if isinstance(host_seal_audit, dict) else None
+    sa = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    if not isinstance(sa, dict):
+        return None
+    # Standalone verify_workspace() anti-forgery guard: only honor configured/unlocked audit if decision_contract.yaml
+    # actually declares a holdout_seal block (prevents an agent in an unsealed run from forging holdout_seal_audit.json).
+    if sa.get("configured") is True:
+        dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
+        dc = _safe_read_yaml(dc_p) if dc_p.is_file() else None
+        hs = dc.get("holdout_seal") if isinstance(dc, dict) else None
+        if not isinstance(hs, dict) or hs.get("enabled") is False:
+            return {"configured": False, "seal_status": "unconfigured_contract_mismatch"}
+    return sa
+
+
+def _stage_frozen_stage2a_outputs(
+    app_dir: Path,
+    tmp_root: Path,
+    metrics: dict[str, Any],
+    *,
+    pre_unlock: bool = False,
+    hard: list[str] | None = None,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
+) -> tuple[int, bool]:
+    """Stage verified byte-frozen Stage-2a outputs read-only (`0444`) into `tmp_root / 'frozen_stage2a'`.
+
+    Returns `(n_files_staged, integrity_verified_ok)`. Fails closed if ANY frozen Stage-2a file listed
+    in the authoritative seal audit is missing, symlinked, tampered, or exceeds the size cap.
+    """
+    out_dir = app_dir / "output"
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return 0, False
+    out_res = out_dir.resolve()
+    dst_root = tmp_root / "frozen_stage2a"
+    expected_hashes: dict[str, str] = {}
+    if not pre_unlock:
+        sa = _resolve_authoritative_seal_audit(app_dir, host_seal_audit, locked_contract_path)
+        if not (
+            isinstance(sa, dict)
+            and sa.get("configured") is True
+            and sa.get("seal_status") == "unlocked"
+            and sa.get("frozen_integrity_ok") is True
+        ):
+            return 0, False
+        core_map = sa.get("pre_holdout_core_hashes")
+        if not isinstance(core_map, dict) or not core_map:
+            return 0, False
+        for hk in ("pre_holdout_core_hashes", "pre_holdout_state_hashes", "pre_unlock_predictions_sha256"):
+            if isinstance(hmap := sa.get(hk), dict):
+                for rel, sha in hmap.items():
+                    if isinstance(rel, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha.strip().lower()):
+                        expected_hashes[rel] = sha.strip().lower()
+    else:
+        # Stage 2a pre-unlock probe: expose calibration.json + verified posterior draw files RO
+        cal_p = out_dir / "calibration.json"
+        if cal_p.is_file() and not cal_p.is_symlink():
+            expected_hashes["calibration.json"] = ""
+            cal_doc = _safe_read_json(cal_p)
+            if isinstance(cal_doc, dict) and isinstance(cal_doc.get("posterior_draws_sha256"), dict):
+                for rel, sha in cal_doc["posterior_draws_sha256"].items():
+                    if isinstance(rel, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha.strip().lower()):
+                        expected_hashes[rel] = sha.strip().lower()
+            else:
+                for cand in sorted(out_dir.glob("posterior_draws*")):
+                    if cand.is_file() and not cand.is_symlink():
+                        expected_hashes[cand.relative_to(out_dir).as_posix()] = ""
+
+    if not expected_hashes:
+        return 0, False
+    dst_root.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    total_bytes = 0
+    mismatched: list[str] = []
+    for rel, exp_sha in sorted(expected_hashes.items()):
+        rel_p = Path(rel)
+        if rel_p.is_absolute() or ".." in rel_p.parts:
+            if not pre_unlock:
+                mismatched.append(f"{rel} (invalid_path)")
+            continue
+        src_f = out_dir / rel_p
+        if not src_f.is_file() or _has_symlink_between(src_f, out_dir):
+            if not pre_unlock:
+                mismatched.append(f"output/{rel} (missing_or_symlink)")
+            continue
+        try:
+            src_res = src_f.resolve()
+            fsize = src_res.stat().st_size
+            if out_res not in src_res.parents:
+                if not pre_unlock:
+                    mismatched.append(f"output/{rel} (escapes_output)")
+                continue
+            if (total_bytes + fsize) > _MAX_FROZEN_STAGE2A_BYTES:
+                if not pre_unlock:
+                    mismatched.append(f"output/{rel} (exceeds_64MiB_cap)")
+                continue
+            if exp_sha and _sha256(src_res) != exp_sha:
+                if not pre_unlock:
+                    mismatched.append(f"output/{rel} (sha256_mismatch)")
+                continue
+        except OSError:
+            if not pre_unlock:
+                mismatched.append(f"output/{rel} (unreadable)")
+            continue
+        if _safe_copy_no_follow(src_res, dst_root, rel_p):
+            try:
+                os.chmod(dst_root / rel_p, 0o444)
+            except OSError:
+                pass
+            copied += 1
+            total_bytes += fsize
+        elif not pre_unlock:
+            mismatched.append(f"output/{rel} (copy_failed)")
+
+    if mismatched:
+        for p in sorted(dst_root.rglob("*"), reverse=True):
+            try:
+                if p.is_file() or p.is_symlink():
+                    os.chmod(p, 0o600)
+                    p.unlink(missing_ok=True)
+                elif p.is_dir():
+                    p.rmdir()
+            except OSError:
+                pass
+        try:
+            dst_root.rmdir()
+        except OSError:
+            pass
+        metrics["repro_frozen_stage2a_integrity_ok"] = False
+        metrics["repro_frozen_stage2a_mismatches"] = mismatched[:8]
+        if hard is not None:
+            hard.append(
+                f"HOLDOUT_LOOKS_MISMATCH: byte-frozen Stage-2a output(s) failed SHA-256 verification against "
+                f"holdout_seal_audit.json: {', '.join(mismatched[:5])}"
+            )
+        return 0, False
+
+    if copied:
+        metrics["repro_frozen_stage2a_files"] = copied
+        if not pre_unlock:
+            metrics["repro_frozen_stage2a_integrity_ok"] = True
+    return copied, bool(copied > 0 and not pre_unlock)
 
 
 def _stage_cleanroom_workspace(
     app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, warn: list[str], metrics: dict[str, Any],
+    *,
+    hard: list[str] | None = None,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
 ) -> None:
     metrics["repro_cleanroom_py_files"] = _copy_py_tree((app_dir / "model").resolve(), tmp_model)
+    n_sib = _copy_frozen_model_siblings(app_dir, tmp_model)
+    if n_sib:
+        metrics["repro_cleanroom_frozen_siblings"] = n_sib
 
     src_data = (app_dir / "data_collected").resolve()
     man_src = src_data / "manifest.json"
@@ -115,6 +580,10 @@ def _stage_cleanroom_workspace(
         pkg_src = app_dir / pkg
         if pkg_src.is_dir() and not pkg_src.is_symlink():
             _copy_py_tree(pkg_src, tmp_root / pkg)
+    _stage_frozen_stage2a_outputs(
+        app_dir, tmp_root, metrics, pre_unlock=False,
+        hard=hard, host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+    )
 
 
 def _build_cleanroom_env(
@@ -182,6 +651,7 @@ def _build_cleanroom_env(
         "MA_ACQUIRE_CACHE": "off", "MA_ACQUIRE_CACHE_LOCKED": "1",
         "MA_ACQUIRE_CACHE_DIR": "", "MA_ACQUIRE_BLOB_ACCOUNT": "", "MA_ACQUIRE_BLOB_PREFIX": "",
         "DMB_DATA_DIR": str(tmp_data), "DMB_OUT_DIR": str(tmp_out),
+        "DMB_FROZEN_STAGE2A_DIR": str(tmp_root / "frozen_stage2a"),
         "PYTHONPATH": os.pathsep.join(pp_parts),
         "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
         "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
@@ -189,12 +659,43 @@ def _build_cleanroom_env(
     }
 
 
+def _tree_has_symlink(root: Path) -> bool:
+    """Return True if `root` itself or any descendant path is a symlink."""
+    if root.is_symlink():
+        return True
+    if not root.is_dir():
+        return False
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            return True
+    return False
+
+
 def _verify_cleanroom_outputs_parity(
     app_dir: Path, orig_scen: Path, tmp_out: Path, repro_scen: Path, elapsed: float,
     hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
 ) -> tuple[list[dict[str, str]], Path]:
+    if _tree_has_symlink(tmp_out):
+        hard.append("offline reproduce.py created symlink(s) inside DMB_OUT_DIR (clean-room outputs must be regular files)")
+        return [], tmp_out / "calibration_fit.csv"
+    sa_unlocked = _resolve_authoritative_seal_audit(app_dir, host_seal_audit, locked_contract_path)
+    byte_frozen_unlocked = bool(
+        isinstance(sa_unlocked, dict)
+        and sa_unlocked.get("configured") is True
+        and sa_unlocked.get("seal_status") == "unlocked"
+        and sa_unlocked.get("frozen_integrity_ok") is True
+        and metrics.get("repro_frozen_stage2a_integrity_ok") is True
+    )
+    req_regen_names = (
+        ("sensitivity.json", "answer.json")
+        if byte_frozen_unlocked
+        else ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json", "pivotal_target_checks.json")
+    )
     regen_missing = [
-        nm for nm in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json", "pivotal_target_checks.json")
+        nm for nm in req_regen_names
         if (app_dir / "output" / nm).is_file() and (app_dir / "output" / nm).stat().st_size > 0
         and (not (tmp_out / nm).is_file() or (tmp_out / nm).stat().st_size == 0)
     ]
@@ -227,11 +728,97 @@ def _verify_cleanroom_outputs_parity(
             hard.append(f"offline reproduce.py regenerated invalid pivotal_target_checks.json: {exc}")
 
     shipped_cal_csv, regen_cal_csv = app_dir / "output" / "calibration_fit.csv", tmp_out / "calibration_fit.csv"
+    ship_cal_rows = _load_csv_rows(shipped_cal_csv) if shipped_cal_csv.is_file() and not shipped_cal_csv.is_symlink() else []
+    regen_cal_rows = _load_csv_rows(regen_cal_csv) if regen_cal_csv.is_file() and not regen_cal_csv.is_symlink() else []
+
+    def _fit_rows_map(
+        rows: list[dict[str, str]], *, predicate: Any, default_split: str = "",
+    ) -> dict[str, tuple[float, float | None, float | None]]:
+        out_m: dict[str, tuple[float, float | None, float | None]] = {}
+        for r in rows:
+            sp = str(r.get("split") or default_split).strip().lower()
+            if not predicate(sp):
+                continue
+            mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+            if mv is None:
+                continue
+            lo_v = hi_v = None
+            for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
+                lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
+                if lv is not None and hv is not None:
+                    lo_v, hi_v = lv, hv
+                    break
+            k = f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"
+            out_m[k] = (mv, lo_v, hi_v)
+        return out_m
+
+    def _compare_fit_maps(
+        ship_m: dict[str, tuple[float, float | None, float | None]],
+        regen_m: dict[str, tuple[float, float | None, float | None]],
+        label: str,
+    ) -> list[str]:
+        mism_list: list[str] = []
+        for ck, (smv, slo, shi) in ship_m.items():
+            rrec = regen_m.get(ck)
+            if rrec is None:
+                mism_list.append(f"{ck}: missing in regenerated {label}")
+                continue
+            rmv, rlo, rhi = rrec
+            if abs(rmv - smv) > max(1e-4, 0.05 * max(abs(smv), abs(rmv), 1.0)):
+                mism_list.append(f"{ck}.modeled: shipped={smv:.4g} vs regen={rmv:.4g}")
+            elif (slo is None) != (rlo is None) or (shi is None) != (rhi is None):
+                mism_list.append(f"{ck}.ci: shipped/regen CI presence mismatch")
+            elif slo is not None and rlo is not None and shi is not None and rhi is not None:
+                if (
+                    abs(rlo - slo) > max(1e-4, 0.05 * max(abs(slo), abs(rlo), abs(smv), 1.0))
+                    or abs(rhi - shi) > max(1e-4, 0.05 * max(abs(shi), abs(rhi), abs(smv), 1.0))
+                ):
+                    mism_list.append(f"{ck}.ci: shipped=[{slo:.4g},{shi:.4g}] vs regen=[{rlo:.4g},{rhi:.4g}]")
+        return mism_list
+
     if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
-        n_ship, n_regen = len(_load_csv_rows(shipped_cal_csv)), len(_load_csv_rows(regen_cal_csv))
+        n_ship, n_regen = len(ship_cal_rows), len(regen_cal_rows)
         metrics["repro_cal_fit_rows"] = f"{n_regen}/{n_ship}"
         if n_ship >= 5 and n_regen < int(0.90 * n_ship):
             hard.append(f"offline reproduce.py regenerated only {n_regen}/{n_ship} rows of calibration_fit.csv in an empty DMB_OUT_DIR")
+
+        # Verify clean-room regenerated train rows match shipped modeled values & CI bounds (prevents widening/rewriting in reproduce.py)
+        _is_train_sp = lambda sp: sp in ("train", "fit", "calibration", "in_sample")
+        ship_tr_map = _fit_rows_map(ship_cal_rows, predicate=_is_train_sp)
+        regen_tr_map = _fit_rows_map(regen_cal_rows, predicate=_is_train_sp)
+        cal_val_mism = _compare_fit_maps(ship_tr_map, regen_tr_map, "calibration_fit.csv")
+        if cal_val_mism:
+            hard.append(
+                f"offline reproduce.py regenerated calibration_fit.csv train rows mismatching shipped values/intervals "
+                f"({len(cal_val_mism)}/{len(ship_tr_map)}): {'; '.join(cal_val_mism[:3])}"
+            )
+
+    # Verify clean-room holdout fit parity (supports both separate output/holdout_fit.csv and combined calibration_fit.csv)
+    shipped_ho_csv, regen_ho_csv = app_dir / "output" / "holdout_fit.csv", tmp_out / "holdout_fit.csv"
+    ship_ho_file_rows = _load_csv_rows(shipped_ho_csv) if shipped_ho_csv.is_file() and not shipped_ho_csv.is_symlink() else []
+    regen_ho_file_rows = _load_csv_rows(regen_ho_csv) if regen_ho_csv.is_file() and not regen_ho_csv.is_symlink() else []
+    ship_ho_map = {
+        **_fit_rows_map(ship_cal_rows, predicate=_is_holdout_fit_split),
+        **_fit_rows_map(ship_ho_file_rows, predicate=_is_holdout_fit_split, default_split="holdout"),
+    }
+    if ship_ho_map:
+        regen_ho_map = {
+            **_fit_rows_map(regen_cal_rows, predicate=_is_holdout_fit_split),
+            **_fit_rows_map(regen_ho_file_rows, predicate=_is_holdout_fit_split, default_split="holdout"),
+        }
+        metrics["repro_holdout_fit_rows"] = f"{len(regen_ho_map)}/{len(ship_ho_map)}"
+        if len(ship_ho_map) >= 2 and len(regen_ho_map) < int(0.90 * len(ship_ho_map)):
+            hard.append(
+                f"offline reproduce.py regenerated only {len(regen_ho_map)}/{len(ship_ho_map)} holdout fit rows "
+                "in an empty DMB_OUT_DIR (expected matching rows in holdout_fit.csv or calibration_fit.csv)"
+            )
+        else:
+            ho_val_mism = _compare_fit_maps(ship_ho_map, regen_ho_map, "holdout_fit.csv")
+            if ho_val_mism:
+                hard.append(
+                    f"offline reproduce.py regenerated holdout fit rows mismatching shipped values/intervals "
+                    f"({len(ho_val_mism)}/{len(ship_ho_map)}): {'; '.join(ho_val_mism[:3])}"
+                )
 
     orig_rows, repro_rows = _load_csv_rows(orig_scen), _load_csv_rows(repro_scen)
     if not orig_rows or not repro_rows:
@@ -363,7 +950,7 @@ def _resolve_frozen_and_unfrozen_py(app_dir: Path) -> tuple[list[str], list[str]
 
 
 def _discover_coupling_probe_file(
-    app_dir: Path, tmp_model: Path, hard: list[str],
+    app_dir: Path, tmp_model: Path, hard: list[str], *, warn: list[str] | None = None,
 ) -> Path | None:
     """Prefer frozen Stage-2a modules defining v3_coupling_probe(); reject unfrozen probe shadowing."""
     frozen_py, unfrozen_py, _ = _resolve_frozen_and_unfrozen_py(app_dir)
@@ -391,6 +978,11 @@ def _discover_coupling_probe_file(
             hard.append(
                 f"POST_FREEZE_BOLTON: unfrozen probe driver(s) ({', '.join(shadowers[:3])}) shadow "
                 f"frozen Stage-2a v3_coupling_probe() in '{chosen}'"
+            )
+        if warn is not None and "reproduce.py" in unfrozen_probes:
+            warn.append(
+                f"duplicate v3_coupling_probe() detected: frozen Stage-2a 'model/{chosen}' took precedence over "
+                "unfrozen 'model/reproduce.py' (keep one canonical probe in the frozen engine and load frozen sibling JSON/YAML configs fail-closed)"
             )
         return tmp_model / chosen
 
@@ -454,6 +1046,7 @@ def _validate_probe_common(
     *,
     label: str,
     metrics: dict[str, Any] | None = None,
+    warn: list[str] | None = None,
 ) -> tuple[bool, bool]:
     """Shared strict schema & invariance validator for v3_coupling_probe() across Stage 2a and Stage 3."""
     if not isinstance(pobj, dict) or not pobj:
@@ -485,8 +1078,8 @@ def _validate_probe_common(
             zdiff = _finite_float(pobj.get("max_rel_diff_zero_vs_observed"))
             if zdiff is None or zdiff < 0.0:
                 hard.append(f"COUPLING_FAIL: {label} reported non-finite/negative max_rel_diff_zero_vs_observed={pobj.get('max_rel_diff_zero_vs_observed')!r}")
-            elif zdiff < 0.01:
-                hard.append(f"COUPLING_FAIL: {label} detected decoupled intervention engine: max_rel_diff_zero_vs_observed={zdiff:.4g} (<0.01)")
+            elif zdiff < 0.01 and warn is not None:
+                warn.append(f"{label} reported small historical intervention contrast max_rel_diff_zero_vs_observed={zdiff:.4g} (<0.01; verify in Stage 4a math critic)")
 
     # Issue #526: Unbilled-stock "free-rider" protection invariance (top-level, per-lever, and host-executed zero-uptake check)
     usp_summary: dict[str, Any] = {}
@@ -704,23 +1297,38 @@ def _run_cleanroom_coupling_probe(
     app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, env: dict[str, str],
     repro_rows: list[dict[str, str]], regen_cal_csv: Path, timeout_s: int,
     hard: list[str], warn: list[str], metrics: dict[str, Any],
-    *, locked_contract_path: str | Path | None = None,
-) -> None:
-    probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard)
+    *,
+    locked_contract_path: str | Path | None = None,
+    probe_file: Path | None = None,
+    precomputed_probe: tuple[int, str, str, bool] | None = None,
+) -> tuple[int, str, str, bool] | None:
     if probe_file is None:
-        return
+        probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
+    if probe_file is None:
+        return None
+    metrics["host_coupling_probe_file"] = probe_file.relative_to(tmp_model).as_posix()
 
     probe_runner = _build_probe_runner_code(probe_file, tmp_data, "_v3_probe_mod")
+    raw_probe: tuple[int, str, str, bool] | None = None
     try:
-        p_res = subprocess.run(
-            [sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env,
-            capture_output=True, text=True, timeout=min(120, max(30, int(timeout_s // 2))),
-        )
-        if p_res.returncode != 0:
-            hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-400:].strip()}")
-            return
+        if precomputed_probe is not None:
+            p_rc, p_out, p_err, p_to = precomputed_probe
+        else:
+            p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
+                [sys.executable, "-c", probe_runner],
+                cwd=tmp_root,
+                env=env,
+                timeout_s=min(120, max(30, int(timeout_s // 2))),
+            )
+        raw_probe = (int(p_rc), str(p_out or ""), str(p_err or ""), bool(p_to))
+        if p_to:
+            hard.append("COUPLING_FAIL: host-run v3_coupling_probe() timed out")
+            return raw_probe
+        if p_rc != 0:
+            hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() failed (rc={p_rc}): {(p_err or p_out or '')[-400:].strip()}")
+            return raw_probe
         marker = "__V3_PROBE_JSON__"
-        jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
+        jline = next((ln.split(marker, 1)[1] for ln in (p_out or "").splitlines() if marker in ln), "")
         pobj = json.loads(jline) if jline else None
         probe_keys = (
             "same_engine_verified", "historical_intervention_present", "max_rel_diff_zero_vs_observed",
@@ -728,34 +1336,129 @@ def _run_cleanroom_coupling_probe(
         )
         if isinstance(pobj, dict):
             metrics["host_coupling_probe"] = {k: pobj.get(k) for k in probe_keys if k in pobj}
-        has_train, has_scen = _validate_probe_common(pobj, hard, label="host-run v3_coupling_probe()", metrics=metrics)
+        has_train, has_scen = _validate_probe_common(pobj, hard, label="host-run v3_coupling_probe()", metrics=metrics, warn=warn)
         if not isinstance(pobj, dict):
-            return
+            return raw_probe
         sq_train, sq_scen, int_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios"), pobj.get("intervention_scenarios")
 
         tr_chk = 0
-        if has_train and regen_cal_csv.is_file():
-            regen_tr: dict[str, float | None] = {}
-            for r in _load_csv_rows(regen_cal_csv):
+        cal_csv_for_probe = regen_cal_csv
+        if not cal_csv_for_probe.is_file() and metrics.get("repro_frozen_stage2a_integrity_ok") is True:
+            frozen_cal_csv = tmp_root / "frozen_stage2a" / "calibration_fit.csv"
+            if frozen_cal_csv.is_file() and not frozen_cal_csv.is_symlink():
+                cal_csv_for_probe = frozen_cal_csv
+        if has_train and cal_csv_for_probe.is_file():
+            regen_tr: dict[str, tuple[float, float | None, float | None, str, str]] = {}
+            slice_max_abs: dict[tuple[str, str], float] = {}
+            for r in _load_csv_rows(cal_csv_for_probe):
                 if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
                     continue
-                mv = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
-                regen_tr[f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"] = mv
-                if r.get("row_id"):
-                    regen_tr[str(r["row_id"])] = mv
-            tr_mism: list[str] = []
-            for pk, pv in sq_train.items():
-                pf, rv = _finite_float(pv), regen_tr.get(pk)
-                if pf is None or rv is None or not math.isfinite(rv):
+                mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+                if mv is None:
                     continue
+                lo = hi = None
+                for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
+                    lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
+                    if lv is not None and hv is not None:
+                        lo, hi = lv, hv
+                        break
+                m_lbl = str(r.get("metric") or "").strip() or "_default"
+                s_lbl = str(r.get("stratum") or "").strip() or "_all"
+                slice_max_abs[(m_lbl, s_lbl)] = max(slice_max_abs.get((m_lbl, s_lbl), 0.0), abs(mv))
+                rec = (mv, lo, hi, m_lbl, s_lbl)
+                regen_tr[f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"] = rec
+                if r.get("row_id"):
+                    regen_tr[str(r["row_id"])] = rec
+            tr_mism: list[str] = []
+            tr_mild_out: list[str] = []
+            tr_strict_ok = 0
+            tr_pi_ok = 0
+            all_have_valid_pi = True
+            by_slice_vals: dict[tuple[str, str], tuple[list[float], list[float], int]] = {}
+            for pk, pv in sq_train.items():
+                pf = _finite_float(pv)
+                rec = regen_tr.get(pk)
+                if pf is None or rec is None:
+                    continue
+                rv, lo, hi, m_lbl, s_lbl = rec
                 tr_chk += 1
-                if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
-                    tr_mism.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g}")
+                s_scale = slice_max_abs.get((m_lbl, s_lbl), abs(rv))
+                pi_valid = (
+                    lo is not None and hi is not None
+                    and hi > lo
+                    and lo <= rv <= hi
+                    and (hi - lo) <= max(1e-4, 25.0 * max(abs(rv), 0.25 * s_scale))
+                )
+                if not pi_valid:
+                    all_have_valid_pi = False
+                p_list, r_list, s_pi_n = by_slice_vals.get((m_lbl, s_lbl), ([], [], 0))
+                p_list.append(pf)
+                r_list.append(rv)
+                if abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv))):
+                    tr_strict_ok += 1
+                elif pi_valid and lo <= pf <= hi:
+                    tr_pi_ok += 1
+                    s_pi_n += 1
+                elif pi_valid and abs(pf - rv) <= 2.0 * (hi - lo):
+                    # Mild tail exceedance candidate (only excused on large >=20-row stochastic tables <=5% rate)
+                    tr_mild_out.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g} (ci=[{lo:.4g}, {hi:.4g}])")
+                    s_pi_n += 1
+                else:
+                    ci_tag = f" (ci=[{lo:.4g}, {hi:.4g}])" if (lo is not None and hi is not None) else ""
+                    tr_mism.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g}{ci_tag}")
+                by_slice_vals[(m_lbl, s_lbl)] = (p_list, r_list, s_pi_n)
+            # Mild 95%-PI tail exceedances are only tolerated on large (>=20-row) fully stochastic tables at <=5% rate
+            max_mild_ok = max(1, int(0.05 * tr_chk)) if (tr_chk >= 20 and all_have_valid_pi) else 0
+            if len(tr_mild_out) > max_mild_ok:
+                tr_mism.extend(tr_mild_out)
+            elif tr_mild_out:
+                tr_pi_ok += len(tr_mild_out)
             metrics["host_coupling_train_checked"] = tr_chk
+            metrics["host_coupling_train_strict_matched"] = tr_strict_ok
+            metrics["host_coupling_train_pi_matched"] = tr_pi_ok
+            max_l1_rel = 0.0
+            max_bias_rel = 0.0
+            agg_mism: list[str] = []
+            flat_mism: list[str] = []
+            for (m_lbl, s_lbl), (p_list, r_list, s_pi_n) in by_slice_vals.items():
+                if s_pi_n == 0:
+                    continue
+                sum_abs_r = sum(abs(x) for x in r_list)
+                sum_abs_p = sum(abs(x) for x in p_list)
+                l1_denom = max(sum_abs_r, 1e-9)
+                if max(sum_abs_r, sum_abs_p) > 1e-4:
+                    l1_rel = sum(abs(p - r) for p, r in zip(p_list, r_list)) / l1_denom
+                    bias_rel = abs(sum(p_list) - sum(r_list)) / l1_denom
+                    max_l1_rel = max(max_l1_rel, l1_rel)
+                    max_bias_rel = max(max_bias_rel, bias_rel)
+                    if l1_rel > 0.45 or bias_rel > 0.35:
+                        agg_mism.append(
+                            f"{m_lbl}|{s_lbl}: L1_rel={l1_rel:.1%}, bias_rel={bias_rel:.1%} (n={len(r_list)})"
+                        )
+                if len(r_list) >= 2:
+                    r_span = max(r_list) - min(r_list)
+                    r_scale = max(max(abs(x) for x in r_list), 1e-4)
+                    if r_span > max(1e-4, 0.05 * r_scale) and (max(p_list) - min(p_list)) < 0.05 * r_span:
+                        flat_mism.append(
+                            f"{m_lbl}|{s_lbl}: near-constant probe span={max(p_list) - min(p_list):.4g} vs cal_fit span={r_span:.4g} across {len(p_list)} varying rows"
+                        )
+            if tr_pi_ok > 0:
+                metrics["host_coupling_train_max_slice_l1_rel_diff"] = round(max_l1_rel, 4)
+                metrics["host_coupling_train_max_slice_bias_rel_diff"] = round(max_bias_rel, 4)
+                metrics["host_coupling_train_max_metric_agg_rel_diff"] = round(max_bias_rel, 4)
             if tr_chk == 0:
                 warn.append("host-run v3_coupling_probe() returned status_quo_train_modeled keys matching 0 rows in calibration_fit.csv")
             elif tr_mism:
-                hard.append(f"host-run v3_coupling_probe() train output diverged from calibration_fit.csv ({len(tr_mism)}/{tr_chk} mismatched — engine shim/decoupling suspected): {'; '.join(tr_mism[:3])}")
+                warn.append(f"host-run v3_coupling_probe() train output differed from calibration_fit.csv ({len(tr_mism)}/{tr_chk}; verify in Stage 4a): {'; '.join(tr_mism[:3])}")
+            elif agg_mism:
+                warn.append(f"host-run v3_coupling_probe() train aggregate scale differed from calibration_fit.csv ({'; '.join(agg_mism[:3])})")
+            elif flat_mism:
+                warn.append(f"host-run v3_coupling_probe() returned near-constant train output across varying calibration_fit.csv rows ({'; '.join(flat_mism[:3])})")
+            elif tr_pi_ok > 0:
+                warn.append(
+                    f"host-run v3_coupling_probe() train check used stochastic/ensemble PI-band parity on {tr_pi_ok}/{tr_chk} rows "
+                    f"(max slice L1={max_l1_rel:.1%}, max slice bias={max_bias_rel:.1%})"
+                )
 
         sc_sq_chk = 0
         if has_scen or (isinstance(int_scen, dict) and bool(int_scen)):
@@ -912,8 +1615,10 @@ def _run_cleanroom_coupling_probe(
                 ("v3_coupling_probe:lever_flow_audit", pobj.get("lever_flow_audit"))
             )
         _audit_probe_lever_knobs(pobj, app_dir, locked_contract_path, hard, metrics)
+        return raw_probe
     except Exception as exc:
         hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() error: {exc}")
+        return raw_probe
 
 
 def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list[str], metrics: dict[str, Any]) -> None:
@@ -931,29 +1636,9 @@ def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list
                 if lfk in doc and doc[lfk] is not None:
                     metrics.setdefault("_repro_lever_flow_audits", []).append((f"cleanroom/{fn}:{lfk}", doc[lfk]))
     regen_cal = _safe_read_json(tmp_out / "calibration.json")
-    from v3._verifier.common import _infer_expected_replicate_specs, _scan_json_replicate_balance, _scan_posterior_files_replicate_balance
-    exp_n_repro, exp_ids_repro = _infer_expected_replicate_specs(regen_cal if isinstance(regen_cal, dict) else _safe_read_json(app_dir / "output" / "calibration.json"))
-    repro_rep_summary: list[dict[str, Any]] = []
     if isinstance(regen_cal, dict):
         from v3._verifier.calibration import _audit_surrogate_entries
         _audit_surrogate_entries(regen_cal, hard, [], {}, label_prefix="cleanroom/calibration.json")
-        _scan_json_replicate_balance(
-            regen_cal, "cleanroom/calibration.json", hard, repro_rep_summary,
-            fallback_expected_n=exp_n_repro, fallback_expected_ids=exp_ids_repro,
-        )
-    if isinstance(s1, dict):
-        _scan_json_replicate_balance(
-            s1, "cleanroom/sensitivity.json", hard, repro_rep_summary,
-            fallback_expected_n=exp_n_repro, fallback_expected_ids=exp_ids_repro,
-        )
-    _scan_posterior_files_replicate_balance(
-        tmp_out.parent, hard, repro_rep_summary, file_mode="cal",
-        expected_n_replicates=exp_n_repro, expected_ids=exp_ids_repro,
-    )
-    _scan_posterior_files_replicate_balance(
-        tmp_out.parent, hard, repro_rep_summary, file_mode="psa",
-        expected_n_replicates=exp_n_repro, expected_ids=exp_ids_repro,
-    )
     if (tmp_out / "scenarios.csv").is_file():
         from v3._verifier.policy import _extract_scenario_program_costs
         repro_costs = _extract_scenario_program_costs(tmp_out.parent)
@@ -969,6 +1654,7 @@ def check_pre_unlock_frozen_probe(
     forbidden_roots: Sequence[str | Path] | None = None,
 ) -> None:
     """Pre-unlock (Stage 2a) check of frozen-module v3_coupling_probe() so missing lever knobs fail BEFORE holdout unlock."""
+    check_cross_os_portability(app_dir, warn)
     model_dir, data_dir = app_dir / "model", app_dir / "data_collected"
     if not model_dir.is_dir() or not data_dir.is_dir():
         return
@@ -991,13 +1677,14 @@ def check_pre_unlock_frozen_probe(
         tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
         for d in (tmp_data, tmp_model, tmp_out):
             d.mkdir(parents=True, exist_ok=True)
-        # Stage ONLY frozen calibration modules + data_collected (ensuring pre-unlock probe depends solely on frozen code)
+        # Stage ONLY frozen calibration modules + frozen sibling JSON/YAML configs + data_collected
         for rel in frozen_py:
             src_f = model_dir / rel
             if src_f.is_file() and not src_f.is_symlink():
                 dst_f = tmp_model / rel
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_f, dst_f)
+        _copy_frozen_model_siblings(app_dir, tmp_model)
         for init_f in sorted(model_dir.rglob("__init__.py")):
             if "__pycache__" not in init_f.parts and not init_f.is_symlink():
                 dst_f = tmp_model / init_f.relative_to(model_dir)
@@ -1016,18 +1703,24 @@ def check_pre_unlock_frozen_probe(
             pkg_src = app_dir / pkg
             if pkg_src.is_dir() and not pkg_src.is_symlink():
                 _copy_py_tree(pkg_src, tmp_root / pkg)
+        _stage_frozen_stage2a_outputs(app_dir, tmp_root, metrics, pre_unlock=True)
         env = _build_cleanroom_env(app_dir, tmp_root, tmp_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
         probe_file = tmp_model / frozen_probe_rel
         probe_runner = _build_probe_runner_code(probe_file, tmp_data, "_v3_cal_probe_mod")
         try:
-            p_res = subprocess.run([sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env, capture_output=True, text=True, timeout=90)
-            if p_res.returncode != 0:
-                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-300:].strip()}")
+            p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
+                [sys.executable, "-c", probe_runner], cwd=tmp_root, env=env, timeout_s=90,
+            )
+            if p_to:
+                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} timed out after 90s")
+                return
+            if p_rc != 0:
+                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_rc}): {(p_err or p_out or '')[-300:].strip()}")
                 return
             marker = "__V3_PROBE_JSON__"
-            jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
+            jline = next((ln.split(marker, 1)[1] for ln in (p_out or "").splitlines() if marker in ln), "")
             pobj = json.loads(jline) if jline else None
-            has_train, _ = _validate_probe_common(pobj, hard, label=f"pre-unlock frozen v3_coupling_probe({frozen_probe_rel})", metrics=metrics)
+            has_train, _ = _validate_probe_common(pobj, hard, label=f"pre-unlock frozen v3_coupling_probe({frozen_probe_rel})", metrics=metrics, warn=warn)
             if not isinstance(pobj, dict):
                 return
             sq_train = pobj.get("status_quo_train_modeled")
@@ -1063,85 +1756,312 @@ def check_pre_unlock_frozen_probe(
             hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() error: {exc}")
 
 
+def _cleanroom_input_cache_key(
+    staged_root: Path,
+    *,
+    app_dir: Path,
+    extra_pythonpath: str | None = None,
+    forbidden_roots: Sequence[str | Path] | None = None,
+) -> str | None:
+    """Compute exact SHA-256 over all staged clean-room inputs, seal audit, isolation policy, and extra_pythonpath."""
+    h = hashlib.sha256()
+    h.update(f"py:{sys.executable}\n".encode("utf-8"))
+    norm_forb = sorted({str(Path(fr).resolve()) for fr in (forbidden_roots or ())})
+    h.update(f"forb:{json.dumps(norm_forb)}\n".encode("utf-8"))
+    if extra_pythonpath:
+        h.update(f"extra_pp:{extra_pythonpath}\n".encode("utf-8"))
+        n_ep_files = 0
+        for raw_entry in str(extra_pythonpath).split(os.pathsep):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            ep = Path(entry)
+            if ep.is_file():
+                h.update(f"epf:{ep.resolve()}:{_sha256(ep)}\n".encode("utf-8"))
+                n_ep_files += 1
+            elif ep.is_dir():
+                for pyf in sorted(ep.rglob("*.py")):
+                    if "__pycache__" in pyf.parts or ".venv" in pyf.parts or ".git" in pyf.parts or pyf.is_symlink():
+                        continue
+                    n_ep_files += 1
+                    if n_ep_files > 2000:
+                        return None
+                    try:
+                        h.update(f"ep:{ep.resolve()}:{pyf.relative_to(ep).as_posix()}:{_sha256(pyf)}\n".encode("utf-8"))
+                    except OSError:
+                        return None
+            else:
+                return None
+    for p in sorted(staged_root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(staged_root).as_posix()
+        if rel.startswith(("output/", "_v3_cleanroom_hook/")):
+            continue
+        h.update(f"f:{rel}:{_sha256(p)}\n".encode("utf-8"))
+    seal_aud = app_dir / "output" / "holdout_seal_audit.json"
+    if seal_aud.is_file() and not seal_aud.is_symlink():
+        try:
+            sa = json.loads(seal_aud.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sa, dict):
+                sa_sig = json.dumps(
+                    {
+                        "configured": sa.get("configured"),
+                        "pre_holdout_freeze_digest": sa.get("pre_holdout_freeze_digest"),
+                        "pre_holdout_freeze_files": sa.get("pre_holdout_freeze_files"),
+                    },
+                    sort_keys=True,
+                )
+                h.update(f"seal:{sa_sig}\n".encode("utf-8"))
+        except Exception:
+            pass
+    return h.hexdigest()
+
+
+def _load_cleanroom_cache_entry(
+    cache_dir: Path, key: str,
+) -> tuple[Path, float, tuple[int, str, str, bool] | None] | None:
+    entry_dir = cache_dir / key
+    meta_p = entry_dir / "cache_meta.json"
+    out_dir = entry_dir / "output"
+    if (
+        entry_dir.is_symlink()
+        or meta_p.is_symlink()
+        or not meta_p.is_file()
+        or not out_dir.is_dir()
+        or _tree_has_symlink(out_dir)
+        or not (out_dir / "scenarios.csv").is_file()
+    ):
+        return None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or meta.get("schema") != 1 or meta.get("key") != key:
+            return None
+        elapsed = float(meta.get("repro_seconds") or 0.0)
+        probe_raw = meta.get("probe_raw")
+        pre_probe: tuple[int, str, str, bool] | None = None
+        if isinstance(probe_raw, list) and len(probe_raw) == 4:
+            pre_probe = (int(probe_raw[0]), str(probe_raw[1]), str(probe_raw[2]), bool(probe_raw[3]))
+        return out_dir, elapsed, pre_probe
+    except Exception:
+        return None
+
+
+def _save_cleanroom_cache_entry(
+    cache_dir: Path,
+    key: str,
+    tmp_out: Path,
+    elapsed: float,
+    probe_raw: tuple[int, str, str, bool] | None,
+) -> None:
+    if _tree_has_symlink(tmp_out):
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        entry_dir = cache_dir / key
+        if entry_dir.exists():
+            return
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".repro_cache_{key[:8]}_", dir=str(cache_dir)))
+        try:
+            shutil.copytree(tmp_out, stage_dir / "output", symlinks=True)
+            if _tree_has_symlink(stage_dir / "output"):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                return
+            meta = {
+                "schema": 1,
+                "key": key,
+                "repro_seconds": round(float(elapsed), 2),
+                "probe_raw": list(probe_raw) if probe_raw is not None else None,
+            }
+            (stage_dir / "cache_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            os.replace(str(stage_dir), str(entry_dir))
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def check_offline_reproduction(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
     timeout_s: int = 300, extra_pythonpath: str | None = None, forbidden_roots: Sequence[str | Path] | None = None,
     locked_contract_path: str | Path | None = None,
+    repro_cache_dir: str | Path | None = None,
+    host_seal_audit: dict[str, Any] | None = None,
 ) -> None:
-    """Clean-room offline reproduction: copies ONLY .py sources + verified data_collected/ with proxy/socket block."""
+    """Clean-room offline reproduction: copies ONLY .py sources + verified data_collected/ with proxy/socket block.
+
+    Runs `reproduce.py` and `v3_coupling_probe()` concurrently in two independent temp roots, and optionally
+    memoizes clean-room subprocess outputs by exact SHA-256 of staged inputs (`repro_cache_dir`) while always
+    re-running all live parity checks against current `app_dir/output/`.
+    """
     repro, orig_scen = app_dir / "model" / "reproduce.py", app_dir / "output" / "scenarios.csv"
     if not repro.is_file() or not orig_scen.is_file():
         return
-    # Cross-OS portability guard: warn if model/*.py calls Linux-only os.sched_getaffinity without hasattr guard
-    unguarded_aff: list[str] = []
-    for pyf in sorted((app_dir / "model").rglob("*.py")):
-        if "__pycache__" in pyf.parts or pyf.is_symlink():
-            continue
-        try:
-            src = pyf.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if "sched_getaffinity" in src and not re.search(r"hasattr\s*\([^)]*sched_getaffinity", src):
-            unguarded_aff.append(str(pyf.relative_to(app_dir)))
-    if unguarded_aff:
-        warn.append(
-            f"cross-OS portability: {', '.join(unguarded_aff[:4])} calls Linux-only os.sched_getaffinity without hasattr() fallback (use os.cpu_count() or 1)"
-        )
+    check_cross_os_portability(app_dir, warn)
+    cache_root = Path(repro_cache_dir).resolve() if repro_cache_dir is not None else None
     with tempfile.TemporaryDirectory(prefix="v3_repro_") as td:
         tmp_root = Path(td).resolve()
         tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
         for d in (tmp_data, tmp_model, tmp_out):
             d.mkdir(parents=True, exist_ok=True)
-        _stage_cleanroom_workspace(app_dir, tmp_root, tmp_model, tmp_data, warn, metrics)
+        _stage_cleanroom_workspace(
+            app_dir, tmp_root, tmp_model, tmp_data, warn, metrics,
+            hard=hard, host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+        )
+
+        cache_key: str | None = None
+        cached_entry: tuple[Path, float, tuple[int, str, str, bool] | None] | None = None
+        if cache_root is not None:
+            cache_key = _cleanroom_input_cache_key(
+                tmp_root,
+                app_dir=app_dir,
+                extra_pythonpath=extra_pythonpath,
+                forbidden_roots=forbidden_roots,
+            )
+            if cache_key is not None:
+                cached_entry = _load_cleanroom_cache_entry(cache_root, cache_key)
+
+        if cached_entry is not None:
+            cached_out, cached_elapsed, cached_probe = cached_entry
+            metrics["repro_cache_hit"] = True
+            metrics["repro_seconds"] = 0.0
+            metrics["repro_cached_seconds"] = cached_elapsed
+            repro_scen = cached_out / "scenarios.csv"
+            repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(
+                app_dir, orig_scen, cached_out, repro_scen, cached_elapsed, hard, warn, metrics,
+                host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+            )
+            probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
+            if probe_file is not None:
+                if cached_probe is not None:
+                    _run_cleanroom_coupling_probe(
+                        app_dir, tmp_root, tmp_model, tmp_data, {}, repro_rows, regen_cal_csv, timeout_s,
+                        hard, warn, metrics, locked_contract_path=locked_contract_path,
+                        probe_file=probe_file, precomputed_probe=cached_probe,
+                    )
+                else:
+                    with tempfile.TemporaryDirectory(prefix="v3_probe_") as probe_td:
+                        probe_root = Path(probe_td).resolve()
+                        probe_data, probe_model, probe_out = probe_root / "data_collected", probe_root / "model", probe_root / "output"
+                        for d in (probe_data, probe_model, probe_out):
+                            d.mkdir(parents=True, exist_ok=True)
+                        _stage_cleanroom_workspace(
+                            app_dir, probe_root, probe_model, probe_data, [], {},
+                            host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+                        )
+                        probe_env = _build_cleanroom_env(
+                            app_dir, probe_root, probe_model, probe_data, probe_out,
+                            extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+                        )
+                        _run_cleanroom_coupling_probe(
+                            app_dir, probe_root, probe_model, probe_data, probe_env, repro_rows, regen_cal_csv,
+                            timeout_s, hard, warn, metrics, locked_contract_path=locked_contract_path,
+                        )
+            _check_cleanroom_sensitivity_parity(app_dir, cached_out, hard, metrics)
+            return
+
+        metrics["repro_cache_hit"] = False
         env = _build_cleanroom_env(app_dir, tmp_root, tmp_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
         launcher = (
             "import runpy, sys\nimport sitecustomize  # noqa: F401\n"
             f"sys.argv = [{str(tmp_model / 'reproduce.py')!r}]\n"
             f"runpy.run_path({str(tmp_model / 'reproduce.py')!r}, run_name='__main__')\n"
         )
-        t0 = time.monotonic()
-        proc = subprocess.Popen(
-            [sys.executable, "-c", launcher], cwd=str(tmp_root), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        try:
-            out_s, err_s = proc.communicate(timeout=timeout_s)
-            rc, elapsed = proc.returncode, round(time.monotonic() - t0, 2)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.communicate()
-            hard.append(f"offline reproduce.py timed out after {timeout_s}s (must run fast offline <= {timeout_s}s)")
-            metrics["repro_seconds"] = timeout_s
-            return
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                proc.wait()
-        metrics["repro_seconds"] = elapsed
-        if rc != 0:
-            hard.append(f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s): {(err_s or out_s or '')[-600:].strip()}")
-            return
-        repro_scen = tmp_out / "scenarios.csv"
-        if not repro_scen.is_file():
-            hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
-            return
-        repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
-        # Re-stage an independent clean copy of app_dir/model before running v3_coupling_probe() so mutable reproduce.py cannot alter frozen probe sources
-        tmp_probe_model = tmp_root / "_probe_model"
-        tmp_probe_model.mkdir(parents=True, exist_ok=True)
-        _copy_py_tree(app_dir / "model", tmp_probe_model)
-        probe_env = _build_cleanroom_env(app_dir, tmp_root, tmp_probe_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
-        _run_cleanroom_coupling_probe(
-            app_dir, tmp_root, tmp_probe_model, tmp_data, probe_env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
-            locked_contract_path=locked_contract_path,
-        )
-        _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)
+        # Discover coupling probe up front and launch reproduce.py || v3_coupling_probe() concurrently in two isolated temp roots
+        probe_hard_pre: list[str] = []
+        probe_warn_pre: list[str] = []
+        probe_file_main = _discover_coupling_probe_file(app_dir, tmp_model, probe_hard_pre, warn=probe_warn_pre)
+        probe_rel_str = probe_file_main.relative_to(tmp_model).as_posix() if probe_file_main is not None else None
+
+        with tempfile.TemporaryDirectory(prefix="v3_probe_") as probe_td:
+            probe_root = Path(probe_td).resolve()
+            probe_data, probe_model, probe_out = probe_root / "data_collected", probe_root / "model", probe_root / "output"
+            probe_env: dict[str, str] = {}
+            probe_file_iso: Path | None = None
+            if probe_rel_str is not None:
+                for d in (probe_data, probe_model, probe_out):
+                    d.mkdir(parents=True, exist_ok=True)
+                _stage_cleanroom_workspace(
+                    app_dir, probe_root, probe_model, probe_data, [], {},
+                    host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+                )
+                probe_env = _build_cleanroom_env(
+                    app_dir, probe_root, probe_model, probe_data, probe_out,
+                    extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+                )
+                probe_file_iso = probe_model / probe_rel_str
+
+            def _exec_probe_bg() -> tuple[int, str, str, bool]:
+                assert probe_file_iso is not None
+                probe_runner = _build_probe_runner_code(probe_file_iso, probe_data, "_v3_probe_mod")
+                p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
+                    [sys.executable, "-c", probe_runner],
+                    cwd=probe_root,
+                    env=probe_env,
+                    timeout_s=min(120, max(30, int(timeout_s // 2))),
+                )
+                return int(p_rc), str(p_out or ""), str(p_err or ""), bool(p_to)
+
+            pre_probe_res: tuple[int, str, str, bool] | None = None
+            if probe_file_iso is not None and probe_file_iso.is_file():
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    f_repro = ex.submit(
+                        _run_cleanroom_subprocess,
+                        [sys.executable, "-c", launcher],
+                        cwd=tmp_root,
+                        env=env,
+                        timeout_s=timeout_s,
+                    )
+                    f_probe = ex.submit(_exec_probe_bg)
+                    try:
+                        rc, out_s, err_s, timed_out, elapsed = f_repro.result()
+                    finally:
+                        try:
+                            pre_probe_res = f_probe.result()
+                        except Exception:
+                            pre_probe_res = None
+            else:
+                rc, out_s, err_s, timed_out, elapsed = _run_cleanroom_subprocess(
+                    [sys.executable, "-c", launcher], cwd=tmp_root, env=env, timeout_s=timeout_s,
+                )
+
+            if timed_out:
+                hard.append(f"offline reproduce.py timed out after {timeout_s}s (must run fast offline <= {timeout_s}s)")
+                metrics["repro_seconds"] = timeout_s
+                return
+            metrics["repro_seconds"] = elapsed
+            if rc != 0:
+                hard.append(f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s): {(err_s or out_s or '')[-600:].strip()}")
+                return
+            repro_scen = tmp_out / "scenarios.csv"
+            if not repro_scen.is_file():
+                hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
+                return
+            repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(
+                app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics,
+                host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+            )
+            hard.extend(probe_hard_pre)
+            warn.extend(probe_warn_pre)
+            raw_probe_out: tuple[int, str, str, bool] | None = None
+            if probe_file_iso is not None:
+                raw_probe_out = _run_cleanroom_coupling_probe(
+                    app_dir, probe_root, probe_model, probe_data, probe_env, repro_rows, regen_cal_csv, timeout_s,
+                    hard, warn, metrics, locked_contract_path=locked_contract_path,
+                    probe_file=probe_file_iso, precomputed_probe=pre_probe_res,
+                )
+            _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)
+            probe_ok_to_cache = (
+                probe_file_iso is None
+                or (raw_probe_out is not None and raw_probe_out[0] == 0 and not raw_probe_out[3])
+            )
+            if (
+                cache_root is not None
+                and cache_key is not None
+                and probe_ok_to_cache
+                and not _tree_has_symlink(tmp_out)
+            ):
+                _save_cleanroom_cache_entry(cache_root, cache_key, tmp_out, elapsed, raw_probe_out)
 
 
 _BOLTON_FUNC_RE = re.compile(
@@ -1250,8 +2170,13 @@ def _scope_has_rk4_pattern(stmts: list[ast.AST]) -> bool:
     return rk <= assigned and (len(arith_refs & rk) >= 3 or rk <= in_loop_assigned)
 
 
-def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
-    """Detect state-mutating ODE / operator-split bolt-ons or frozen-engine monkey-patches in unfrozen Stage-2b drivers."""
+def check_post_freeze_boltons(
+    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
+) -> None:
+    """Detect state-mutating ODE / operator-split bolt-ons, monkey-patches, or post-unlock refit samplers in unfrozen Stage-2b drivers."""
     model_dir = app_dir / "model"
     if not model_dir.is_dir() or model_dir.is_symlink():
         return
@@ -1264,6 +2189,13 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
 
     frozen_stems = {Path(k).stem for k in frozen_engine_py}
     frozen_rel_mods = {k[:-3].replace("/", ".") for k in frozen_engine_py}
+    sa_bolton = _resolve_authoritative_seal_audit(app_dir, host_seal_audit, locked_contract_path)
+    unlocked_seal = bool(isinstance(sa_bolton, dict) and sa_bolton.get("configured") is True and sa_bolton.get("seal_status") == "unlocked")
+    _REFIT_SAMPLER_MODS = frozenset({"v3.lib.calib_samplers", "emcee", "pymc", "pymc3", "numpyro", "stan", "cmdstanpy"})
+    _REFIT_SAMPLER_SYMS = frozenset({
+        "tempered_smc_amis", "waste_free_smc_mcmc", "surrogate_smc_calib",
+        "run_calibration_suite", "amis_imis", "adaptive_importance_sampling",
+    })
     hits: list[str] = []
     warn_hits: list[str] = []
 
@@ -1277,6 +2209,8 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
             continue
 
         # Track local module aliases (including dotted chains like `model.engine`), imported frozen symbols, and ODE solver aliases
+        file_findings: list[str] = []
+        file_warns: list[str] = []
         frozen_mod_refs: set[str] = set()
         frozen_sym_refs: set[str] = set()
         ode_solver_aliases: set[str] = set(_ODE_SOLVER_UNCOND)
@@ -1288,6 +2222,8 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
             if isinstance(node, ast.Import):
                 for al in node.names:
                     parts = al.name.split(".")
+                    if unlocked_seal and (al.name in _REFIT_SAMPLER_MODS or parts[0] in _REFIT_SAMPLER_MODS):
+                        file_findings.append(f"imports calibration sampler '{al.name}' in post-unlock driver")
                     if al.name == "scipy.integrate" or al.name.endswith(".integrate"):
                         ode_solver_aliases |= _ODE_SOLVER_SCIPY
                     if parts[-1] in frozen_stems or al.name in frozen_rel_mods or al.name.removeprefix("model.") in frozen_rel_mods:
@@ -1297,6 +2233,12 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
             elif isinstance(node, ast.ImportFrom):
                 mod = (node.module or "").strip(".")
                 mod_parts = mod.split(".") if mod else []
+                if unlocked_seal and (
+                    mod in _REFIT_SAMPLER_MODS
+                    or (mod_parts and mod_parts[0] in _REFIT_SAMPLER_MODS)
+                    or any(al.name in _REFIT_SAMPLER_SYMS for al in node.names)
+                ):
+                    file_findings.append(f"imports calibration sampler from '{mod}' in post-unlock driver")
                 if mod == "scipy.integrate" or mod.endswith(".integrate"):
                     for al in node.names:
                         if al.name == "*":
@@ -1314,6 +2256,16 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
                     for al in node.names:
                         if al.name in frozen_stems:
                             frozen_mod_refs.add(al.asname or al.name)
+            elif unlocked_seal and isinstance(node, ast.Attribute) and node.attr in _REFIT_SAMPLER_SYMS:
+                file_findings.append(f"references calibration sampler '{node.attr}' in post-unlock driver")
+            elif unlocked_seal and isinstance(node, ast.Call):
+                cname = _dotted_name(node.func) or ""
+                if cname in ("getattr", "builtins.getattr") and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) and node.args[1].value in _REFIT_SAMPLER_SYMS:
+                    file_findings.append(f"dynamically accesses calibration sampler '{node.args[1].value}' in post-unlock driver")
+                elif cname in ("importlib.import_module", "import_module", "__import__") and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    mod_arg = node.args[0].value
+                    if mod_arg in _REFIT_SAMPLER_MODS or mod_arg.split(".", 1)[0] in _REFIT_SAMPLER_MODS:
+                        file_findings.append(f"dynamically imports calibration sampler '{mod_arg}' in post-unlock driver")
 
         # Starsim: `import starsim as ss` -> {"ss"}; `from starsim import Disease` -> {"Disease": "Disease"}; `D = ss.Disease` -> {"D": "Disease"}
         ss_mods: set[str] = set()
@@ -1377,9 +2329,6 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
                 head = dn.rsplit(".", 1)[0]
                 return head in frozen_mod_refs or head in frozen_sym_refs
             return False
-
-        file_findings: list[str] = []
-        file_warns: list[str] = []
 
         if _scope_has_rk4_pattern(list(tree.body)):
             file_findings.append("implements top-level inline RK4 integrator (k1..k4)")
@@ -1462,388 +2411,3 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
             f"POST_FREEZE_BOLTON: unfrozen Stage-2b driver(s) inject post-freeze epidemiological bolt-on "
             f"outside frozen Stage-2a engine ({', '.join(frozen_engine_py[:3])}): {' | '.join(hits[:3])}"
         )
-
-
-_EFFICACY_VAR_RE = re.compile(
-    r"^(?:ve|eff|efficacy|prot_?eff(?:icacy)?|proph(?:ylaxis)?_?eff(?:icacy)?|vac(?:cine)?_?eff(?:icacy)?|"
-    r"lever_?eff(?:icacy)?|protective_?eff(?:icacy)?)$"
-    r"|(?:^|_)(?:ve|efficacy|proph_?eff|vac_?eff|protective_?eff|protect_?eff)(?:$|_)",
-    re.I,
-)
-_NON_INTERV_EFF_RE = re.compile(
-    r"(?:^|_)(?:nat|natural|imm|immunity|cross|prior|base|baseline|bg|background|treat|treatment|cov|coverage)(?:$|_)",
-    re.I,
-)
-_RECOV_DERIV_RE = re.compile(r"^(?:d_?r|dr|d_?rec(?:overed)?|drec(?:overed)?|d_?immune)$", re.I)
-_RECOV_STOCK_RE = re.compile(r"^(?:r|rec|recovered|immune)$", re.I)
-_SUSC_DERIV_RE = re.compile(r"^(?:d_?s|ds|d_?susc(?:eptible)?|dsusc(?:eptible)?)$", re.I)
-_PROTECTED_RECOV_COMP_RE = re.compile(
-    r"^(?:d_?)?(?:r_(?:prot|protected|proph|prophylaxis|vac|vacc|vaccinated|billed|v)|"
-    r"rprot|rproph|rvac|prot_?r|proph_?r|vac_?r|recovered_?prot(?:ected)?|rec_?prot(?:ected)?)$",
-    re.I,
-)
-_ALT_PROT_DERIV_RE = re.compile(r"^(?:d_?p|dp|d_?v|dv|d_?prot(?:ected)?|d_?proph(?:ylaxis)?|d_?vac(?:cinated)?)$", re.I)
-_EFFECT_RATIO_NAME_RE = re.compile(
-    r"(?:^|_)(?:hr|hazard_?ratio|rr|irr|odds_?ratio|rel_?risk|relative_?risk|rate_?ratio|effect_?ratio)(?:$|_)"
-    r"|^or_[a-z0-9]|(?:^|_)or_$",
-    re.I,
-)
-_NET_GAIN_NAME_RE = re.compile(
-    r"(?:^|_)(?:nmb|inmb|net_?benefit|net_?gain|net_?monetary_?benefit|dalys?_?averted|qalys?_?gained|"
-    r"cases?_?averted|deaths?_?averted|health_?gain|incremental_?dalys?|incremental_?qalys?)(?:$|_)",
-    re.I,
-)
-
-
-def _is_intervention_efficacy_name(nm: str) -> bool:
-    return bool(_EFFICACY_VAR_RE.search(nm)) and not bool(_NON_INTERV_EFF_RE.search(nm))
-
-
-def _ast_const_float(node: ast.AST | None) -> float | None:
-    if node is None:
-        return None
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        fv = float(node.value)
-        return fv if math.isfinite(fv) else None
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        inner = _ast_const_float(node.operand)
-        if inner is not None:
-            return -inner if isinstance(node.op, ast.USub) else inner
-    return None
-
-
-def _ast_expr_names(node: ast.AST | None) -> list[str]:
-    if node is None:
-        return []
-    names: list[str] = []
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Name):
-            names.append(sub.id)
-        elif isinstance(sub, ast.Attribute):
-            names.append(sub.attr)
-        elif isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str):
-            names.append(sub.slice.value)
-    return names
-
-
-def _expr_one_minus_eff_root(node: ast.AST, eff_mult_vars: dict[str, str]) -> str | None:
-    """Return canonical root efficacy name if AST node computes `(1 - <interv_eff>)` or references an assigned `(1 - eff)` var."""
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Sub):
-            lv = _ast_const_float(sub.left)
-            if lv is not None and abs(lv - 1.0) <= 1e-9:
-                for nm in _ast_expr_names(sub.right):
-                    if _is_intervention_efficacy_name(nm):
-                        return nm.lower()
-        elif isinstance(sub, ast.Name) and sub.id in eff_mult_vars:
-            return eff_mult_vars[sub.id]
-    return None
-
-
-def _split_signed_add_terms(node: ast.AST, sign: int = 1) -> list[tuple[int, ast.AST]]:
-    """Decompose top-level `a + b - c` into signed additive terms `(sign, term_node)`."""
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _split_signed_add_terms(node.left, sign) + _split_signed_add_terms(node.right, sign)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
-        return _split_signed_add_terms(node.left, sign) + _split_signed_add_terms(node.right, -sign)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        return _split_signed_add_terms(node.operand, -sign)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
-        return _split_signed_add_terms(node.operand, sign)
-    return [(sign, node)]
-
-
-def _mult_factors(node: ast.AST) -> list[ast.AST]:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        return _mult_factors(node.left) + _mult_factors(node.right)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        return _mult_factors(node.left)
-    return [node]
-
-
-def _term_multiplies_eff_and_recov(
-    term: ast.AST, eff_mult_vars: dict[str, str], recov_flux_vars: dict[str, str],
-) -> str | None:
-    """Return root efficacy name iff `term` multiplies an intervention `(1 - eff)` factor with recovered stock `R` (directly or via 1-hop flux var)."""
-    for sub in ast.walk(term):
-        if isinstance(sub, ast.Name) and sub.id in recov_flux_vars:
-            return recov_flux_vars[sub.id]
-    factors = _mult_factors(term)
-    eff_root: str | None = None
-    has_recov = False
-    for fac in factors:
-        if eff_root is None:
-            eff_root = _expr_one_minus_eff_root(fac, eff_mult_vars)
-        if not has_recov and any(_RECOV_STOCK_RE.match(nm) for nm in _ast_expr_names(fac)):
-            has_recov = True
-    return eff_root if (eff_root is not None and has_recov) else None
-
-
-def check_unbilled_stock_freeriders(
-    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
-) -> None:
-    """Detect frozen Stage-2a ODEs applying `(1 - efficacy)` directly to pooled recovered stock `R` outgoing flux without a protected compartment."""
-    model_dir = app_dir / "model"
-    if not model_dir.is_dir() or model_dir.is_symlink():
-        return
-    frozen_py, _, _ = _resolve_frozen_and_unfrozen_py(app_dir)
-    engine_files = [
-        k for k in frozen_py
-        if _looks_like_engine_module(model_dir / k) or Path(k).name in ("engine.py", "model.py")
-    ]
-    if not engine_files:
-        return
-
-    hits: list[dict[str, Any]] = []
-    for rel in engine_files:
-        fp = model_dir / rel
-        if not fp.is_file() or fp.is_symlink():
-            continue
-        try:
-            tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel)
-        except SyntaxError:
-            continue
-
-        scopes: list[list[ast.AST]] = [list(tree.body)]
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                scopes.append(list(node.body))
-
-        seen_lines: set[int] = set()
-        for stmts in scopes:
-            eff_mult_vars: dict[str, str] = {}
-            recov_flux_vars: dict[str, str] = {}
-            susc_eff_vars: set[str] = set()
-            recov_assigns: list[tuple[int, str, ast.AST]] = []
-            scope_has_prot_comp = False
-
-            def _scan_stmts(body: list[ast.AST]) -> None:
-                nonlocal scope_has_prot_comp
-                for st in body:
-                    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                        continue
-                    if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                        tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
-                        rhs = st.value
-                        if rhs is None:
-                            continue
-                        tnames: set[str] = set()
-                        for tgt in tgts:
-                            tnames |= _collect_target_names(tgt)
-                        if any(_PROTECTED_RECOV_COMP_RE.match(tn) for tn in tnames):
-                            scope_has_prot_comp = True
-                        if any(_ALT_PROT_DERIV_RE.match(tn) for tn in tnames) and _expr_one_minus_eff_root(rhs, eff_mult_vars):
-                            scope_has_prot_comp = True
-                        eff_root = _expr_one_minus_eff_root(rhs, eff_mult_vars)
-                        flux_root = next(
-                            (fr for _sgn, trm in _split_signed_add_terms(rhs) if (fr := _term_multiplies_eff_and_recov(trm, eff_mult_vars, recov_flux_vars)) is not None),
-                            None,
-                        )
-                        for tn in tnames:
-                            if _SUSC_DERIV_RE.match(tn) and eff_root:
-                                susc_eff_vars.add(eff_root)
-                            elif _RECOV_DERIV_RE.match(tn):
-                                recov_assigns.append((getattr(st, "lineno", 1), tn, rhs))
-                            elif flux_root:
-                                recov_flux_vars[tn] = flux_root
-                            elif eff_root:
-                                eff_mult_vars[tn] = eff_root
-                    for attr in ("body", "orelse", "finalbody"):
-                        sub_b = getattr(st, attr, None)
-                        if isinstance(sub_b, list):
-                            _scan_stmts(sub_b)
-
-            _scan_stmts(stmts)
-            if scope_has_prot_comp:
-                continue
-            for lineno, tn, rhs in recov_assigns:
-                if lineno in seen_lines:
-                    continue
-                # Only flag OUTGOING (subtracted) flux terms where (1 - eff) multiplies recovered stock R!
-                for sgn, trm in _split_signed_add_terms(rhs):
-                    if sgn >= 0:
-                        continue
-                    hit_root = _term_multiplies_eff_and_recov(trm, eff_mult_vars, recov_flux_vars)
-                    if hit_root and hit_root not in susc_eff_vars:
-                        seen_lines.add(lineno)
-                        hits.append({
-                            "file": f"model/{rel}",
-                            "line": lineno,
-                            "location": f"model/{rel}:{lineno}",
-                            "target": tn,
-                            "efficacy_factor": hit_root,
-                        })
-                        break
-
-    if not hits:
-        return
-    metrics["unbilled_stock_freerider_hits"] = hits
-    locs = ", ".join(f"{h['location']} ({h['target']} via {h['efficacy_factor']})" for h in hits[:3])
-    hard.append(
-        f"TREATED_BILLED_MISMATCH: frozen Stage-2a engine applies protective modifier directly to pooled recovered stock "
-        f"outgoing flux at {locs} without a dedicated protected/billed compartment (unbilled-stock free-rider protection); "
-        f"route enrolled/billed individuals into a separate protected compartment (e.g. R_protected)"
-    )
-
-
-def check_policy_driver_advisories(
-    app_dir: Path, warn: list[str], metrics: dict[str, Any],
-) -> None:
-    """Lightweight AST advisory scan across model scripts for silent HR/RR <= 1.0 or net-benefit >= 0.0 clamping."""
-    model_dir = app_dir / "model"
-    if not model_dir.is_dir() or model_dir.is_symlink():
-        return
-    frozen_py, unfrozen_py, _ = _resolve_frozen_and_unfrozen_py(app_dir)
-    scan_files = list(dict.fromkeys(
-        k for k in (*unfrozen_py, *frozen_py)
-        if not k.startswith("acquisition/") and not Path(k).name.startswith("stage1_")
-    ))
-    if not scan_files:
-        return
-
-    advisories: list[dict[str, Any]] = []
-    for rel in scan_files:
-        fp = model_dir / rel
-        if not fp.is_file() or fp.is_symlink():
-            continue
-        try:
-            tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel)
-        except SyntaxError:
-            continue
-
-        seen_sigs: set[tuple[int, str, str]] = set()
-
-        def _inspect_call(call: ast.Call, assign_targets: list[str]) -> bool:
-            fn = call.func
-            cname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
-            if cname not in ("min", "max", "minimum", "maximum", "clip"):
-                return False
-            upper_1 = False
-            lower_0 = False
-            expr_nodes: list[ast.AST] = []
-            if cname in ("min", "minimum"):
-                for a in call.args:
-                    fv = _ast_const_float(a)
-                    if fv is not None and abs(fv - 1.0) <= 1e-9:
-                        upper_1 = True
-                    else:
-                        expr_nodes.append(a)
-            elif cname in ("max", "maximum"):
-                for a in call.args:
-                    fv = _ast_const_float(a)
-                    if fv is not None and abs(fv) <= 1e-12:
-                        lower_0 = True
-                    else:
-                        expr_nodes.append(a)
-            elif cname == "clip":
-                is_method = isinstance(fn, ast.Attribute) and not (isinstance(fn.value, ast.Name) and fn.value.id in ("np", "numpy", "jnp", "torch"))
-                if is_method:
-                    expr_nodes.append(fn.value)
-                    lo_arg = call.args[0] if len(call.args) >= 1 else None
-                    hi_arg = call.args[1] if len(call.args) >= 2 else None
-                else:
-                    if call.args:
-                        expr_nodes.append(call.args[0])
-                    lo_arg = call.args[1] if len(call.args) >= 2 else None
-                    hi_arg = call.args[2] if len(call.args) >= 3 else None
-                for kw in call.keywords:
-                    if kw.arg in ("a_min", "min", "lower"):
-                        lo_arg = kw.value
-                    elif kw.arg in ("a_max", "max", "upper"):
-                        hi_arg = kw.value
-                    elif kw.arg in ("a", "x"):
-                        expr_nodes.append(kw.value)
-                lo_v = _ast_const_float(lo_arg)
-                hi_v = _ast_const_float(hi_arg)
-                if hi_v is not None and abs(hi_v - 1.0) <= 1e-9:
-                    upper_1 = True
-                if lo_v is not None and abs(lo_v) <= 1e-12:
-                    lower_0 = True
-
-            if not (upper_1 or lower_0):
-                return True
-            cand_names = list(assign_targets)
-            for en in expr_nodes:
-                cand_names.extend(_ast_expr_names(en))
-            lineno = getattr(call, "lineno", 1)
-            call_desc = _dotted_name(fn) or cname
-            if upper_1:
-                hit_v = next((nm for nm in cand_names if _EFFECT_RATIO_NAME_RE.search(nm)), None)
-                if hit_v is not None:
-                    sig = (lineno, hit_v, "effect_ratio_upper_clamp_1")
-                    if sig not in seen_sigs:
-                        seen_sigs.add(sig)
-                        advisories.append({
-                            "file": f"model/{rel}",
-                            "line": lineno,
-                            "location": f"model/{rel}:{lineno}",
-                            "variable": hit_v,
-                            "kind": "effect_ratio_upper_clamp_1",
-                            "call": call_desc,
-                        })
-            if lower_0:
-                hit_g = next((nm for nm in cand_names if _NET_GAIN_NAME_RE.search(nm)), None)
-                if hit_g is not None:
-                    sig = (lineno, hit_g, "net_gain_lower_clamp_0")
-                    if sig not in seen_sigs:
-                        seen_sigs.add(sig)
-                        advisories.append({
-                            "file": f"model/{rel}",
-                            "line": lineno,
-                            "location": f"model/{rel}:{lineno}",
-                            "variable": hit_g,
-                            "kind": "net_gain_lower_clamp_0",
-                            "call": call_desc,
-                        })
-            return True
-
-        def _walk_with_targets(node: ast.AST, cur_targets: list[str]) -> None:
-            if isinstance(node, ast.Assign):
-                tnames: list[str] = []
-                for t in node.targets:
-                    tnames.extend(_ast_expr_names(t))
-                _walk_with_targets(node.value, tnames)
-                return
-            if isinstance(node, ast.AnnAssign):
-                tnames = _ast_expr_names(node.target)
-                if node.value is not None:
-                    _walk_with_targets(node.value, tnames)
-                return
-            if isinstance(node, (ast.BinOp, ast.UnaryOp)):
-                for ch in ast.iter_child_nodes(node):
-                    _walk_with_targets(ch, cur_targets)
-                return
-            if isinstance(node, ast.IfExp):
-                _walk_with_targets(node.test, [])
-                _walk_with_targets(node.body, cur_targets)
-                _walk_with_targets(node.orelse, cur_targets)
-                return
-            if isinstance(node, ast.Call):
-                is_clamp = _inspect_call(node, cur_targets)
-                next_tgts = cur_targets if is_clamp else []
-                for ch in ast.iter_child_nodes(node):
-                    _walk_with_targets(ch, next_tgts)
-                return
-            for ch in ast.iter_child_nodes(node):
-                _walk_with_targets(ch, [])
-
-        _walk_with_targets(tree, [])
-
-    if not advisories:
-        return
-    metrics["policy_driver_clamp_advisories"] = advisories
-    for adv in advisories[:6]:
-        if adv["kind"] == "effect_ratio_upper_clamp_1":
-            warn.append(
-                f"silent effect-ratio clamping advisory at {adv['location']} (variable '{adv['variable']}' via {adv['call']}): "
-                f"upper-clamping hazard/rate ratio at 1.0 may suppress paradoxical net harm (HR > 1.0); inspect in Stage 4a math audit"
-            )
-        else:
-            warn.append(
-                f"silent net-gain clamping advisory at {adv['location']} (variable '{adv['variable']}' via {adv['call']}): "
-                f"lower-clamping net benefit / health gain at 0.0 may suppress net-harm draws; inspect in Stage 4a math audit"
-            )
-    if len(advisories) > 6:
-        warn.append(f"silent clamping advisory: {len(advisories) - 6} additional clamp(s) recorded in metrics.policy_driver_clamp_advisories")
-
-

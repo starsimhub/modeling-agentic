@@ -31,7 +31,7 @@ from v3.prompts import (
     STAGE2A_LAB_WAVE1_AUTOPSY_PROMPT,
     STAGE2A_UPFRONT_LAB_PROMPT,
 )
-from v3.snapshots import _ignore_symlinks, _parse_critic_verdict, _to_float_safe, compute_exact_total_cost
+from v3.snapshots import _ignore_symlinks, _parse_critic_verdict, _rmtree_safe, _to_float_safe, compute_exact_total_cost
 
 _ISO_DATE_RANGE_RE = re.compile(
     r"^\s*(\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?)\s*(?:\.\.|__|/|to|--|[–—]|_(?=\d{4}))\s*(\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?)\s*$",
@@ -65,8 +65,9 @@ _SEVERE_FAILURE_PREFIXES = (
 )
 _LAB_WALL_CAP_S = 1500.0
 _LAB_SPEND_CAP_USD = 22.0
-_LAB_PROBE_TIMEOUT_S = 600
+_LAB_PROBE_TIMEOUT_S = 360
 _LAB_PROBE_BUDGET_USD = 5.50
+_CONSORTIUM_TEAM_A_TIMEOUT_S = 420
 
 
 def _safe_round(val: float | None, ndigits: int = 4) -> float | None:
@@ -98,7 +99,7 @@ def _runner_failed(res: Any) -> bool:
 def _create_isolated_consortium_root(prefix: str = "v3_consortium_") -> Path:
     root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     os.chmod(root, 0o700)
-    atexit.register(shutil.rmtree, str(root), True)
+    atexit.register(_rmtree_safe, root)
     return root
 
 
@@ -1493,8 +1494,8 @@ def _prototype_has_usable_artifacts(work_dir: Path) -> bool:
 
 def prepare_consortium_workspace(app_dir: Path, work_dir: Path) -> None:
     """Create an isolated prototype sandbox copying frozen Stage 1 inputs (strictly post-seal)."""
-    if work_dir.exists():
-        shutil.rmtree(work_dir, ignore_errors=True)
+    if work_dir.exists() or work_dir.is_symlink():
+        _rmtree_safe(work_dir)
     (work_dir / "model").mkdir(parents=True, exist_ok=True)
     (work_dir / "output").mkdir(parents=True, exist_ok=True)
     src_data = app_dir / "data_collected"
@@ -1545,6 +1546,23 @@ def _entry_primary_rolling(entry: dict[str, Any]) -> float | None:
         if cand is not None:
             return cand
     return None
+
+
+def _comparable_free_run_wape(ref_entry: dict[str, Any], probe_entry: dict[str, Any]) -> tuple[float, float] | None:
+    """Return strictly comparable non-negative `(ref_wape, probe_wape)` on the same unconditioned metric."""
+    r_pm = ref_entry.get("pre_holdout_metrics") if isinstance(ref_entry.get("pre_holdout_metrics"), dict) else {}
+    p_pm = probe_entry.get("pre_holdout_metrics") if isinstance(probe_entry.get("pre_holdout_metrics"), dict) else {}
+    r_rep = ref_entry.get("reported_diagnostics") if isinstance(ref_entry.get("reported_diagnostics"), dict) else {}
+    p_rep = probe_entry.get("reported_diagnostics") if isinstance(probe_entry.get("reported_diagnostics"), dict) else {}
+    if r_rep.get("filtering_used") is True or p_rep.get("filtering_used") is True:
+        rw = _to_float_safe(r_pm.get("reported_free_run_wape"))
+        pw = _to_float_safe(p_pm.get("reported_free_run_wape"))
+    else:
+        rw = _to_float_safe(r_pm.get("train_wape"))
+        pw = _to_float_safe(p_pm.get("train_wape"))
+    if rw is None or pw is None or rw <= 1e-6 or pw < 0.0:
+        return None
+    return rw, pw
 
 
 def _entry_primary_r2(entry: dict[str, Any]) -> float | None:
@@ -1663,6 +1681,26 @@ def _probe_improved_enough(
         rel_sse_reduction = abs_gain / max(1.0 - b_r2, 1e-6)
         if abs_gain >= min_abs_r2_gain and rel_sse_reduction >= min_rel_gain:
             return True, f"free_run_r2_improved:{b_r2:.3f}->{w_r2:.3f}"
+
+    # Also recognize substantial (>=20%) apples-to-apples non-negative free-run WAPE reduction
+    # strictly when rolling WAPE exists on both sides and did not regress by >10% (clamped to baseline).
+    for p, parent_e, is_base_parent in non_regressing_wave:
+        p_roll = _entry_strict_rolling_wape(p)
+        ref_roll = _entry_strict_rolling_wape(parent_e) if parent_e is not None else None
+        if ref_roll is None and base_rolls:
+            ref_roll = min(base_rolls)
+        elif not is_base_parent and ref_roll is not None and base_rolls:
+            ref_roll = min(ref_roll, min(base_rolls))
+        if ref_roll is None or p_roll is None or p_roll > max(1.10 * ref_roll, ref_roll + 1e-6):
+            continue
+        ref_candidates = [parent_e] if (parent_e is not None and is_base_parent) else ([parent_e] + valid_base if parent_e is not None else valid_base)
+        pairs = [pair for ref_e in ref_candidates if (pair := _comparable_free_run_wape(ref_e, p)) is not None]
+        if not pairs:
+            continue
+        ref_wape = min(rw for rw, _ in pairs)
+        p_wape = pairs[0][1]
+        if ((ref_wape - p_wape) / ref_wape) >= max(0.20, min_rel_gain):
+            return True, f"free_run_wape_improved:{ref_wape:.3f}->{p_wape:.3f}"
 
     return False, "plateau_below_15pct_gain"
 
@@ -1871,7 +1909,7 @@ def run_upfront_lab(
     _runner_failures_out: list[bool] | None = None,
 ) -> dict[str, Any]:
     """Run conditional fast-probe Upfront Experimentation Lab (<= 2 waves, <= 1500s wall, holdout_looks = 0)."""
-    max_rounds = min(2, max(0, int(getattr(orch.cfg, "max_upfront_lab_rounds", 2))))
+    max_rounds = min(2, max(0, int(getattr(orch.cfg, "max_upfront_lab_rounds", 1))))
     probe_budget = round(_LAB_PROBE_BUDGET_USD, 2)
     budget_note = _provider_budget_enforcement_note(orch, probe_budget)
     if not getattr(orch.cfg, "enable_upfront_lab", True) or max_rounds < 1 or not bakeoff.get("needs_upfront_lab"):
@@ -2038,7 +2076,7 @@ def run_upfront_lab(
                             fb_res = _call_builder_lab(
                                 orch, fb_tag, prompt, resume=False, budget=probe_budget, timeout_s=fb_tmo,
                                 cwd=probe_dir, cfg_dir_override=cfg_base / f"{orch.cfg.builder}_{fb_sid}",
-                                session_id=fb_sid, track_main_cap=False, effort="medium",
+                                session_id=fb_sid, track_main_cap=False, effort="low",
                             )
                             with runner_lock:
                                 lab_runner_failures.append(_runner_failed(fb_res))
@@ -2055,7 +2093,7 @@ def run_upfront_lab(
                     res = _call_builder_lab(
                         orch, tag, prompt, resume=False, budget=probe_budget, timeout_s=cur_tmo,
                         cwd=probe_dir, cfg_dir_override=cfg_base / f"{orch.cfg.builder}_{sid}",
-                        session_id=sid, track_main_cap=False, effort="medium",
+                        session_id=sid, track_main_cap=False, effort="low",
                     )
                     with runner_lock:
                         lab_runner_failures.append(_runner_failed(res))
@@ -2164,8 +2202,8 @@ def run_upfront_lab(
         win_archive_dir = str(winning_probe.get("archive_dir") or (arch_lab_dir / str(winning_probe["probe_key"])))
         win_model_dst = orch.app_dir / "model" / "lab_winning_probe"
         try:
-            if win_model_dst.exists():
-                shutil.rmtree(win_model_dst, ignore_errors=True)
+            if win_model_dst.exists() or win_model_dst.is_symlink():
+                _rmtree_safe(win_model_dst)
             _copy_py_tree(Path(str(winning_probe["work_dir"])) / "model", win_model_dst)
             if win_model_dst.is_dir():
                 win_model_dir = str(win_model_dst)
@@ -2301,7 +2339,7 @@ def run_consortium_and_autopsy(
     orch._call_builder(
         "stage15_physics_memo", instruction + "\n\n" + STAGE15_PHYSICS_MEMO_PROMPT,
         resume=False, budget=orch._builder_cap(9.0, budget_scale, min_headroom=3.5),
-        session_id="builder_s15_sealed", track_main_cap=True,
+        session_id="builder_s15_sealed", track_main_cap=True, effort="medium",
     )
     phys_res, phys_mut, _ = orch._run_guarded_critic(
         "stage15_physics_critic", STAGE15_PHYSICS_CRITIQUE_PROMPT.format(instruction=instruction),
@@ -2331,14 +2369,15 @@ def run_consortium_and_autopsy(
     prompt_a = STAGE2A_CONSORTIUM_CHARTER_PROMPT.format(charter_label="A", charter_name="Charter A", work_dir=str(work_a), instruction=instruction)
     prompt_b = STAGE2A_CONSORTIUM_CHARTER_PROMPT.format(charter_label="B", charter_name="Charter B", work_dir=str(work_b), instruction=instruction)
     cons_tmo = max(300, int(orch.cfg.consortium_timeout_s)) if orch.cfg.consortium_timeout_s else None
+    team_a_tmo = min(cons_tmo, _CONSORTIUM_TEAM_A_TIMEOUT_S) if cons_tmo else _CONSORTIUM_TEAM_A_TIMEOUT_S
     proto_budget = round(6.5 * budget_scale, 2)
 
     charter_runs_failed: list[bool] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         f_a = ex.submit(
             orch._call_builder, "stage2a_consortium_A", prompt_a, resume=False, budget=proto_budget,
-            timeout_s=cons_tmo, cwd=work_a, cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_A",
-            session_id="consortium_A", track_main_cap=False, effort="medium",
+            timeout_s=team_a_tmo, cwd=work_a, cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_A",
+            session_id="consortium_A", track_main_cap=False, effort="low",
         )
         f_b = ex.submit(
             orch._call_peer_builder, "stage2a_consortium_B", prompt_b, cwd=work_b,
@@ -2360,14 +2399,15 @@ def run_consortium_and_autopsy(
     if not _prototype_has_usable_artifacts(work_b) and orch.cfg.enable_consortium_b_fallback:
         print(f"[v3] consortium Team B emitted no usable prototype artifacts; running isolated fresh-context {orch.cfg.builder} Charter B fallback...", flush=True)
         consortium_b_fallback_used = True
+        work_b = work_b.parent / "work_B_fallback"
         prepare_consortium_workspace(orch.app_dir, work_b)
         try:
             res_fb = orch._call_builder(
                 "stage2a_consortium_B_fallback",
                 prompt_b + "\n\nIMPORTANT: Build Charter B cleanly from scratch as a genuinely distinct mechanistic alternative to Charter A (isolated workspace; zero shared state with Charter A).",
-                resume=False, budget=proto_budget, timeout_s=cons_tmo, cwd=work_b,
+                resume=False, budget=proto_budget, timeout_s=team_a_tmo, cwd=work_b,
                 cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_B_fallback",
-                session_id="consortium_B_fallback", track_main_cap=False, effort="medium",
+                session_id="consortium_B_fallback", track_main_cap=False, effort="low",
             )
             charter_runs_failed.append(_runner_failed(res_fb))
         except Exception as exc:
@@ -2404,7 +2444,7 @@ def run_consortium_and_autopsy(
     will_run_lab = bool(
         bakeoff.get("needs_upfront_lab")
         and getattr(orch.cfg, "enable_upfront_lab", True)
-        and int(getattr(orch.cfg, "max_upfront_lab_rounds", 2)) >= 1
+        and int(getattr(orch.cfg, "max_upfront_lab_rounds", 1)) >= 1
     )
     lab_plan_inst = STAGE2A_AUTOPSY_LAB_PLAN_INSTRUCTION if will_run_lab else ""
     autopsy_imgs = [p for p in (bakeoff.get("diagnostic_images") or []) if Path(p).is_file()][:4]

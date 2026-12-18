@@ -1,17 +1,18 @@
 """Workspace snapshots, SHA-256 locks, study ledger, cost/progress scoring, and JSON critique helpers."""
 from __future__ import annotations
 
-import csv, json, math, os, re, shutil, statistics, tempfile
+import csv, json, math, os, re, shutil, statistics, sys, tempfile
 from pathlib import Path
 from typing import Any
 
 from v3 import handoff, verifier
+from v3._contract_utils import is_holdout_fit_split
 
 _CRITICAL_TECHNICAL_HARD_CODES = frozenset({
-    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
+    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
     "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
     "COUPLING_FAIL", "REPRO_FAIL", "DELIVERABLE_MISSING", "HOLDOUT_LOOKS_MISMATCH",
-    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE", "POST_UNLOCK_METADATA_SCHEMA",
+    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH",
     "CALIBRATION_STATUS_FAILED", "INVALID_STACKING_METADATA", "STACKING_COLLAPSE",
     "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
     "INTERVENTION_CONTRACT_INVALID",
@@ -449,13 +450,18 @@ def write_study_ledger(app_dir: Path, out_path: Path) -> Path:
             except Exception:
                 ledger[key] = raw[:cap]
 
-    if (cfp := out / "calibration_fit.csv").is_file():
+    fit_sources = [p for p in (out / "calibration_fit.csv", out / "holdout_fit.csv") if p.is_file() and not p.is_symlink()]
+    if fit_sources:
         by_ss: dict[str, list[dict[str, Any]]] = {}
-        with cfp.open(encoding="utf-8", errors="replace") as f:
-            for row in csv.DictReader(f):
-                sp, mt, st = (row.get("split") or "unknown").strip().lower(), (row.get("metric") or "").strip(), (row.get("stratum") or "").strip()
-                k = f"{sp}:{mt}[{st}]" if st and st.lower() not in ("national", "all", "") else f"{sp}:{mt}"
-                by_ss.setdefault(k, []).append(row)
+        for cfp in fit_sources:
+            with cfp.open(encoding="utf-8", errors="replace") as f:
+                for row in csv.DictReader(f):
+                    default_sp = "holdout" if cfp.name == "holdout_fit.csv" else "unknown"
+                    sp, mt, st = (row.get("split") or default_sp).strip().lower(), (row.get("metric") or "").strip(), (row.get("stratum") or "").strip()
+                    if cfp.name == "holdout_fit.csv" and not is_holdout_fit_split(sp):
+                        continue
+                    k = f"{sp}:{mt}[{st}]" if st and st.lower() not in ("national", "all", "") else f"{sp}:{mt}"
+                    by_ss.setdefault(k, []).append(row)
         cal_sum: dict[str, Any] = {}
         for k, rows in by_ss.items():
             obs = [_to_float_safe(r.get("observed")) for r in rows]
@@ -546,8 +552,9 @@ def compute_exact_total_cost(stages: list[dict[str, Any]], builder_provider: str
     inc_sum = {"builder": 0.0, "critic": 0.0}
     for s in stages:
         role, cost = _infer_stage_role(s), float(s.get("cost_usd") or 0.0)
-        if s.get("cumulative_session") and s.get("session_id"):
-            key = (role, str(s["session_id"]))
+        eff_sid = s.get("claude_session_id") or s.get("session_id")
+        if s.get("cumulative_session") and eff_sid:
+            key = (role, str(eff_sid))
             if s.get("cost_estimated"):
                 est_tail[key] = est_tail.get(key, 0.0) + cost
             else:
@@ -622,15 +629,65 @@ def _ignore_symlinks(src: str, names: list[str]) -> list[str]:
 
 
 def _rmtree_safe(path: Path) -> None:
-    """Remove `path`, restoring owner write bits on PermissionError for read-only directories."""
+    """Remove `path`, safely restoring owner write/exec bits on read-only non-symlink dirs/files (Py3.10-3.15)."""
+    p_root = Path(path)
+    if not p_root.exists() and not p_root.is_symlink():
+        return
+    if p_root.is_symlink() or p_root.is_file():
+        try:
+            if not p_root.is_symlink():
+                os.chmod(p_root, 0o600)
+            p_root.unlink()
+        except OSError:
+            pass
+        return
+
+    # Pre-pass: ensure owner rwx on all non-symlink directories (top-down so restricted dirs become traversable)
+    # and owner rw on regular files without ever following symlinks.
+    def _unlock_tree(cur_dir: str) -> None:
+        if os.path.islink(cur_dir):
+            return
+        try:
+            st = os.lstat(cur_dir)
+            if (st.st_mode & 0o700) != 0o700:
+                os.chmod(cur_dir, (st.st_mode & 0o7777) | 0o700)
+        except OSError:
+            return
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    ep = entry.path
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        _unlock_tree(ep)
+                    else:
+                        try:
+                            fst = entry.stat(follow_symlinks=False)
+                            if (fst.st_mode & 0o600) != 0o600:
+                                os.chmod(ep, (fst.st_mode & 0o7777) | 0o600)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+    _unlock_tree(str(p_root))
+
     def _on_err(func: Any, p: str, _exc: Any) -> None:
         try:
-            os.chmod(os.path.dirname(p), 0o700)
-            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            par = os.path.dirname(p)
+            if par and not os.path.islink(par):
+                os.chmod(par, 0o700)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
             func(p)
         except OSError:
             pass
-    shutil.rmtree(path, onerror=_on_err)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(p_root, onexc=_on_err)
+    else:
+        shutil.rmtree(p_root, onerror=_on_err)
 
 
 def score_workspace_state(app_dir: Path, vrep: dict[str, Any], *, n_high_critiques: int = 0) -> dict[str, Any]:

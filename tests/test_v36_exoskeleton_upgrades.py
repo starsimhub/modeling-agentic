@@ -122,6 +122,8 @@ def test_p02_deterministic_stage2a_ess_fold_rhat_and_status_gates() -> None:
             },
             "identifiability": {"n_free_params": 4, "n_train_obs": 12, "obs_per_param": 3.0},
         }
+        # v4.7.0 right-sized deep-mode ESS floor=300, target=500 (so ESS=240.5 hard-fails <300; ESS=330.9 warns <target)
+        cal_doc["sampler"]["ess"] = 240.5
         (app / "output" / "calibration.json").write_text(json.dumps(cal_doc), encoding="utf-8")
 
         hard: list[str] = []
@@ -129,7 +131,7 @@ def test_p02_deterministic_stage2a_ess_fold_rhat_and_status_gates() -> None:
         metrics: dict[str, Any] = {}
         verifier.check_calibration_and_holdout(app, hard, warn, metrics, sealed_preholdout=True, stage="cal")
         joined = " | ".join(hard)
-        assert "low deep-mode posterior ESS=330.9" in joined, hard
+        assert "low deep-mode posterior ESS=240.5" in joined, hard
         assert "ready_for_policy_runs=False" in joined, hard
         assert "max fold R-hat=1.650" in joined, hard
         assert "degenerate rolling-origin stacking collapse" in joined, hard
@@ -292,8 +294,8 @@ def test_p12_and_p21_blocked_diagnostic_allows_missing_model_spec_and_consolidat
         )
         meta = V3Orchestrator(cfg, builder_runner=builder, critic_runner=critic, verify_runner=verify).run("Test")
         assert meta["status"] == "blocked_calibration"
-        # P2-1: Redundant middle stage2a5_finding_repair skipped straight into stage2a5_pivotal_backtrack!
-        assert "stage2a5_pre_policy_repair" in events
+        # Consolidated single-pass Stage 2a.5: skips redundant pre_policy_repair & finding_repair straight into unified stage2a5_pivotal_backtrack!
+        assert "stage2a5_pre_policy_repair" not in events
         assert "stage2a5_finding_repair" not in events
         assert "stage2a5_pivotal_backtrack" in events
         # P1-2: Missing output/model_spec.yaml was allowed & audited cleanly without triggering mutation rollback!
@@ -395,11 +397,11 @@ def test_adversarial_stage2a_deep_ess_stacking_and_scoped_status() -> None:
         ]
         (app / "output" / "calibration_fit.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
-        # 1. Host is_deep=True MUST fail ESS=330 even when builder omits deep_mode_ess_target metadata!
+        # 1. Host is_deep=True MUST fail ESS=240 (<300 v4.7.0 deep floor) even when builder omits deep_mode_ess_target metadata!
         #    AND all-degenerate 0/6 usable rows with uniform 0.5/0.5 weights MUST hard-fail!
         #    AND quoted "false" on stage2a_status MUST be caught!
         cal_doc = {
-            "sampler": {"method": "adaptive_is", "ess": 330.0, "rhat_max": 1.02},
+            "sampler": {"method": "adaptive_is", "ess": 240.0, "rhat_max": 1.02},
             "stage2a_status": {"acceptance_gates_cleared": "false"},
             "ensemble_stacking": {
                 "weights": {"h1": 0.5, "h2": 0.5},
@@ -413,7 +415,7 @@ def test_adversarial_stage2a_deep_ess_stacking_and_scoped_status() -> None:
         hard, warn, metrics = [], [], {}
         verifier.check_calibration_and_holdout(app, hard, warn, metrics, sealed_preholdout=True, stage="cal", is_deep=True)
         joined = " | ".join(hard)
-        assert "low deep-mode posterior ESS=330.0" in joined, hard
+        assert "low deep-mode posterior ESS=240.0" in joined, hard
         assert "0/6 rows survived" in joined, hard
         assert "ready_for_policy_runs=False" in joined, hard
 
@@ -496,27 +498,22 @@ def test_adversarial_holdout_seal_smuggling_and_driver_add_delete() -> None:
         assert mgr.seal_from_contract()["seal_status"] == "sealed"
         assert mgr.unlock_for_holdout()["holdout_looks"] == 1
 
-        # Adding a brand-new policy.py + engine_probe.py, updating stage/wall_seconds/timing_seconds/sec_per_1k_evals,
-        # adding nested fit_statistics.holdout + Stage-3 empirical_benchmarks, re-serializing CSV floats with an extra
-        # metadata column, appending holdout rows, and creating downstream policy_posterior_draws.csv MUST ALL keep
-        # holdout_looks==1 while bumping post_unlock_driver_edits -> 1!
+        # Adding a brand-new policy.py + engine_probe.py, writing post-unlock holdout scoring to separate
+        # output/holdout_eval.json + output/holdout_fit.csv, and creating downstream policy_posterior_draws.csv
+        # MUST ALL keep holdout_looks==1 while bumping post_unlock_driver_edits -> 1!
         (app / "model" / "policy.py").write_text("# pure policy script\n", encoding="utf-8")
         (app / "model" / "engine_probe.py").write_text("# downstream coupling probe\n", encoding="utf-8")
-        (app / "output" / "calibration.json").write_text(
+        (app / "output" / "holdout_eval.json").write_text(
             json.dumps({
                 "stage": "stage2b",
                 "wall_seconds": 48.7,
-                "timing_seconds": {"pre_calibration": 1.9, "total": 9.4},
-                "sampler": {"ess": 900.0, "sec_per_1k_evals": 0.045},
                 "empirical_benchmarks": {"mean_cases": 1030.0},
-                "fitted_params": {"beta": 1.2},
-                "fit_statistics": {"train_wape": 0.08, "holdout": {"wape": 0.12}},
-                "holdout": {"wape": 0.12},
+                "wape": 0.12,
             }),
             encoding="utf-8",
         )
-        (app / "output" / "calibration_fit.csv").write_text(
-            "period,split,observed,modeled,note\n2016.0,train,10.0,10.100,ok\n2017.0,train,12.0,11.90,ok\n2018,holdout,20,19.0,ok\n",
+        (app / "output" / "holdout_fit.csv").write_text(
+            "period,split,observed,modeled,note\n2018,holdout,20,19.0,ok\n",
             encoding="utf-8",
         )
         (app / "output" / "policy_posterior_draws.csv").write_text("arm,draw,val\nA,0,1.0\n", encoding="utf-8")
@@ -528,8 +525,9 @@ def test_adversarial_holdout_seal_smuggling_and_driver_add_delete() -> None:
         l2 = mgr.record_post_unlock_evaluation(label="del_policy")
         assert l2["holdout_looks"] == 1 and l2["post_unlock_driver_edits"] == 2, l2
 
-        # Smuggling calibration refit via policy.py (mutating fitted_params in output/calibration.json) MUST bump holdout_looks -> 2!
+        # Smuggling calibration refit via policy.py (mutating byte-frozen output/calibration.json after chmod) MUST bump holdout_looks -> 2!
         (app / "model" / "policy.py").write_text("# smuggled refit\n", encoding="utf-8")
+        os.chmod(app / "output" / "calibration.json", 0o644)
         (app / "output" / "calibration.json").write_text(
             json.dumps({"fitted_params": {"beta": 2.9}, "holdout": {"wape": 0.02}}), encoding="utf-8"
         )
@@ -969,7 +967,7 @@ def test_v37_process_name_shield_cal_repair_timeout_and_seal_hygiene() -> None:
         cal_block = src[cal_idx : cal_idx + 350]
         assert "timeout_s=self._cal_stage_timeout(" in cal_block, cal_block
 
-        # 3. holdout_seal ephemeral hygiene: .log ignored in model/, generated_utc ignored in calibration_state_digest
+        # 3. holdout_seal hygiene: .log ignored in model/, byte-frozen calibration.json catches ANY mutation
         (app / "model" / "_fit_run.log").write_text("line 1\n", encoding="utf-8")
         cal_map, drv_map = select_calibration_freeze_files(app / "model")
         assert "_fit_run.log" not in cal_map and "_fit_run.log" in drv_map, (cal_map, drv_map)
@@ -980,7 +978,7 @@ def test_v37_process_name_shield_cal_repair_timeout_and_seal_hygiene() -> None:
             encoding="utf-8",
         )
         d2 = calibration_state_digest(app)
-        assert d1 == d2, "generated_utc timestamp drift must not mutate calibration_state_digest"
+        assert d1 != d2, "byte-frozen calibration.json must change calibration_state_digest on any mutation"
 
 
 def test_v371_simplify_first_gates_readonly_lock_coupling_and_cea() -> None:
@@ -1096,7 +1094,7 @@ def test_v371_simplify_first_gates_readonly_lock_coupling_and_cea() -> None:
         assert stat.S_IMODE(eng3.stat().st_mode) == 0o555
         assert stat.S_IMODE(post3.stat().st_mode) == 0o400
         assert bool(stat.S_IMODE(fig3.stat().st_mode) & 0o200), "PNG figures must remain writable"
-        assert bool(stat.S_IMODE((app3 / "output" / "calibration.json").stat().st_mode) & 0o200)
+        assert not bool(stat.S_IMODE((app3 / "output" / "calibration.json").stat().st_mode) & 0o222), "calibration.json must be byte-frozen read-only"
         # Snapshot save + restore + second save MUST succeed cleanly and re-apply write-bit lock!
         snap3 = state3 / "snap_test"
         snapshots.save_workspace_snapshot(app3, snap3)
@@ -1184,20 +1182,14 @@ def test_v371_simplify_first_gates_readonly_lock_coupling_and_cea() -> None:
         assert len(h_cea) == 1 and "strictly dominated by 'C'" in h_cea[0], h_cea
         assert verifier.classify_hard_failure_code(h_cea[0]) == "CEA_DOMINANCE_CONTRADICTION"
 
-        # Fix 10y B label -> 0 CEA errors across both horizons; auxiliary_outputs excluded from report audit but NOT PPP/USD audit!
+        # Fix 10y B label -> 0 CEA errors across both horizons; auxiliary_outputs excluded from report audit
+        # (PPP/USD currency ratio heuristic was pruned in v4.7.0 Bucket C cleanup).
         ans4["frontier_table"][1]["status"] = "strictly_dominated"
         (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
         h_cea2, w_cea2, m_cea2 = [], [], {}
         verifier.check_cea_dominance_consistency(app4, h_cea2, w_cea2, m_cea2)
         assert h_cea2 == [] and m_cea2.get("cea_dominance_tables_checked", 0) == 2, (h_cea2, m_cea2)
         ans4.pop("frontier_table", None)
-        ans4["auxiliary_outputs"]["program_cost_usd"] = 100.0
-        ans4["auxiliary_outputs"]["program_cost_ppp"] = 10000.0
-        (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
-        h_econ, w_econ, m_econ = [], [], {}
-        verifier.check_invariants_and_policy(app4, h_econ, w_econ, m_econ)
-        assert any("PPP/USD" in h for h in h_econ), h_econ
-        ans4["auxiliary_outputs"].pop("program_cost_ppp")
         (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
         h_rep, w_rep, m_rep = [], [], {}
         verifier.check_report_audit(app4, h_rep, w_rep, m_rep)

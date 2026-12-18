@@ -54,8 +54,8 @@ _FIT_AMPLITUDE_DIRECTIVE = (
     "\n\n## FIT_AMPLITUDE_COLLAPSE Structural Directive (Mandatory)\n"
     "`FIT_AMPLITUDE_COLLAPSE` fired because a phase-sensitive deterministic fit flattened cyclic/stochastic trajectories "
     "toward the time mean. Replace the phase-sensitive deterministic likelihood with a stochastic / SMC process-noise "
-    "likelihood (e.g., `v3.lib.calib.run_smc_likelihood` or an equivalent particle-filter / state-space process-noise "
-    "likelihood) so endogenous amplitude and timing variability are preserved rather than smoothed out.\n"
+    "likelihood (e.g., a Starsim sim under `solver='binomial'` scored by `ss.fitting.ParticleFilter` after `sim.init()`, `v3.lib.calib.run_smc_likelihood` "
+    "for own code, or an equivalent particle-filter / state-space process-noise likelihood) so endogenous amplitude and timing variability are preserved rather than smoothed out.\n"
 )
 
 

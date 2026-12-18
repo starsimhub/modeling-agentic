@@ -1,4 +1,4 @@
-# Core runtime dependencies for modeling-agentic v4.1 (Python 3.10 - 3.14).
+# Core runtime dependencies for modeling-agentic v4.1 (Python 3.12 - 3.14: Starsim v4 needs 3.12).
 # Cloud VM/Coiled extras live in requirements-cloud.txt.
 
 # --- v4 Core & Scientific Exoskeleton ---
@@ -7,6 +7,7 @@ scipy>=1.11,<2
 pandas>=2.1,<4
 matplotlib>=3.8,<4
 numba>=0.60,<1
+starsim>=4.0.3,<5   # The agent builds its models with it; v3.lib.calibrate and v3.lib.scenarios run them
 PyYAML>=6.0,<7
 Pillow>=10.0,<13
 requests>=2.31,<3

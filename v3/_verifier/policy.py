@@ -731,6 +731,9 @@ def check_report_audit(
             f"holdout_seal_audit.json reports frozen_integrity_ok=False (holdout_looks={n_ho}); "
             "frozen Stage-2a model/state diverged after unlock"
         )
+    ss_frozen, ss_now = (sa_doc.get("pre_holdout_starsim_version"), sa_doc.get("starsim_version")) if isinstance(sa_doc, dict) else (None, None)
+    if ss_frozen and ss_frozen != ss_now:
+        warn.append(f"Starsim changed from {ss_frozen} to {ss_now} after the model was frozen at holdout unlock; results from the frozen model may differ")
     ic_phase, p2_anchors = _read_ic_phase_and_anchors(app_dir)
     has_independent_seal = seal_st == "sealed" or pre_seal == "sealed"
     p2_unsealed = ic_phase == "phase2_unblinded_recalibration" and not has_independent_seal

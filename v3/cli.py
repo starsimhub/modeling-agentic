@@ -175,19 +175,25 @@ def run_preflight_check(
     probe = cli_prober or _probe_cli
 
     lines = ["modeling-agentic v4.1 — Pre-Flight Environment Check", "=" * 54]
-    py_ok = sys.version_info >= (3, 10)
+    py_ok = sys.version_info >= (3, 12)
     ok = py_ok
-    lines.append(f"[{'PASS' if py_ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
+    lines.append(f"[{'PASS' if py_ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.12, for Starsim v4)")
     if loaded_env_files:
         lines.append(f"[INFO] Loaded .env file(s): {', '.join(loaded_env_files)}")
 
-    required_mods = (("numpy", "numpy"), ("scipy", "scipy"), ("pandas", "pandas"), ("matplotlib", "matplotlib"), ("yaml", "PyYAML"), ("requests", "requests"))
+    required_mods = (("numpy", "numpy"), ("scipy", "scipy"), ("pandas", "pandas"), ("matplotlib", "matplotlib"), ("yaml", "PyYAML"), ("requests", "requests"), ("starsim", "starsim"))
     missing = [pkg for mod, pkg in required_mods if importlib.util.find_spec(mod) is None]
     if missing:
         ok = False
         lines.append(f"[FAIL] Missing Python packages: {', '.join(missing)} -> run: pip install -r requirements.txt")
     else:
-        lines.append("[PASS] Core scientific Python packages installed (numpy, scipy, pandas, matplotlib, PyYAML, requests)")
+        lines.append("[PASS] Core scientific Python packages installed (numpy, scipy, pandas, matplotlib, PyYAML, requests, starsim)")
+        from v3.holdout_seal import _starsim_version
+        ss_ver = _starsim_version()
+        ss_num = tuple(int(x) for x in re.findall(r"\d+", ss_ver or "")[:3])
+        if not (4, 0, 3) <= ss_num < (5,):
+            ok = False
+            lines.append(f"[FAIL] Starsim {ss_ver} installed (requires >= 4.0.3, < 5) -> run: pip install -r requirements.txt")
 
     if importlib.util.find_spec("docx") is not None:
         lines.append("[PASS] Optional Word export package installed (python-docx)")

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Fast pre-flight smoke runner for modeling-agentic v3 (replay $0/5s + live-micro ~$1-2/4m).
+"""Fast pre-flight smoke runner for modeling-agentic v3 (replay $0/5s + live-micro ~$4-6/15-20m).
 
 Modes:
   - `replay` ($0, ~2-5s): Verifies all v3 package imports, Harbor file discovery, Cowork plugin build,
     and replays `v3.verifier` + `v3.claim_review` + `HoldoutSealManager.dry_run_seal_check` read-only
     across supplied workspaces (or a built-in synthetic prepared-intake fixture).
-  - `live-micro` (~$1-2, ~3-6m, zero Docker): Stages a tiny synthetic prepared-intake workspace with
+  - `live-micro` (~$4-6, ~15-20m with Codex critics failing; more with Claude critics; zero Docker): Stages a tiny synthetic prepared-intake workspace with
     physical holdout sealing, typed PR #506 `claim_evidence`, and `pivotal_targets`, then runs real
     `V3Orchestrator` (live Claude + live Codex) end-to-end through Stage 2a -> 2a.5 -> 2b -> 3 -> 4a/4b -> 5
     to catch CLI, prompt-schema, auth, seal, provenance, or packaging regressions before expensive runs.
@@ -363,10 +363,11 @@ def run_live_micro_smoke(
     run_deadline_s: int,
     resume_from: str | None = None,
     builder_model: str = "claude-fable-5-2",
+    critic: str = "codex",
     critic_model: str = "gpt-rosalind-astra",
     critic_fallback_model: str = "gpt-6.2-sol-healthcare",
 ) -> int:
-    """Live synthetic micro-E2E smoke (~$1-2, ~3-6m, zero Docker) exercising real Claude + Codex + seal + verifier."""
+    """Live synthetic micro-E2E smoke (zero Docker) exercising real Claude + Codex (or Claude critics) + seal + verifier."""
     from v3.orchestrator import V3Config, V3Orchestrator
 
     # Ensure ~/.local/bin and /opt/homebrew/bin are on PATH for local claude/codex binaries
@@ -407,7 +408,7 @@ def run_live_micro_smoke(
             mode="fast",
             builder="claude",
             builder_model=builder_model,
-            critic="codex",
+            critic=critic,
             critic_model=critic_model,
             critic_fallback_model=critic_fallback_model,
             consortium_boxloop=consortium,
@@ -506,9 +507,12 @@ def main() -> int:
     ap.add_argument("--deadline", type=int, default=1800, help="Outer run deadline seconds for live-micro (default 1800)")
     ap.add_argument("--resume-from", choices=["calibration_review", "policy"], default=None, help="Resume an existing live-micro work_dir from checkpoint")
     ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", "claude-fable-5-2"))
+    ap.add_argument("--critic", choices=["codex", "claude"], default=os.environ.get("V3_CRITIC", "codex"))
     ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", "gpt-rosalind-astra"))
     ap.add_argument("--critic-fallback-model", default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", "gpt-6.2-sol-healthcare"))
     args = ap.parse_args()
+    if args.critic == "claude" and not args.critic_model.startswith("claude"):  # The Codex defaults name GPT models
+        args.critic_model = args.critic_fallback_model = args.builder_model
 
     if args.mode == "replay":
         return run_replay_smoke(args.workspace)
@@ -519,6 +523,7 @@ def main() -> int:
         run_deadline_s=args.deadline,
         resume_from=args.resume_from,
         builder_model=args.builder_model,
+        critic=args.critic,
         critic_model=args.critic_model,
         critic_fallback_model=args.critic_fallback_model,
     )

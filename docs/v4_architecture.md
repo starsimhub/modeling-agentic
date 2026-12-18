@@ -1,6 +1,6 @@
 # `modeling-agentic v4.3` Architecture Guide
 
-`modeling-agentic v4.3` is an interactive-scientist exoskeleton for autonomous quantitative epidemiological and health-economics modeling. Instead of a rigid YAML modeling DSL (archived on branch `v2`), one persistent native-Python scientist session writes clean vectorized (and optionally `@numba.njit`-compiled) models backed by an optional scientific library (`v3/lib/`), a bounded **Upfront Model Lab** (`v3/consortium.py`), adaptive **Tempered SMC-AMIS** & persistent worker pools (`v3/lib/calib.py`), local paper/dataset ingestion (`--local-data-dir` locally & on Azure Coiled), hard host-side physical holdout sealing (`v3/holdout_seal.py`), a modular deterministic clean-room exit verifier (`v3/verifier.py` + `v3/_verifier/`), cross-family parallel adversarial auditors (Claude + Codex), and a SHA-256 read-only *Lancet*-grade publication layer (`v3/brief_format.py`, `v3/publish.py`, `v3/brief_assessment.py`) with a zero-context Stage 5 Cold Reader clarity audit.
+`modeling-agentic v4.3` is an interactive-scientist exoskeleton for autonomous quantitative epidemiological and health-economics modeling. Instead of a rigid YAML modeling DSL (archived on branch `v2`), one persistent native-Python scientist session builds its models with Starsim v4 (declared states and transitions; its own NumPy/`@numba.njit` code only for forms Starsim cannot express), backed by an optional scientific library (`v3/lib/`), a bounded **Upfront Model Lab** (`v3/consortium.py`), adaptive **Tempered SMC-AMIS** & persistent worker pools (`v3/lib/calib.py`), local paper/dataset ingestion (`--local-data-dir` locally & on Azure Coiled), hard host-side physical holdout sealing (`v3/holdout_seal.py`), a modular deterministic clean-room exit verifier (`v3/verifier.py` + `v3/_verifier/`), cross-family parallel adversarial auditors (Claude + Codex), and a SHA-256 read-only *Lancet*-grade publication layer (`v3/brief_format.py`, `v3/publish.py`, `v3/brief_assessment.py`) with a zero-context Stage 5 Cold Reader clarity audit.
 
 ## Pipeline Architecture
 
@@ -9,7 +9,7 @@ flowchart LR
   S1["Stage 1: Acquire (Local Papers/Data + L1/L2 Cache + OA Waterfall + Connectors) + Forensics + Contract"] --> S125["Stage 1.25: Cross-Model Data & Holdout-Quality Gate + Top-Up"]
   S125 --> SEAL["Host Physical Holdout Seal (holdout_seal.py)"]
   SEAL --> S15["Stage 1.5 (--mode deep): Physics Memo + Parallel Consortium (Claude A + Codex B) + Upfront Model Lab"]
-  S15 --> S2A["Stage 2a: Native Python / Numba Calibration (AMIS or Tempered SMC-AMIS) + Rolling-Origin CV + Fig 1"]
+  S15 --> S2A["Stage 2a: Starsim Model + Calibration (AMIS or Tempered SMC-AMIS) + Rolling-Origin CV + Fig 1"]
   S2A --> VCAL["v3.verifier --stage cal (Guards #1-#2)"]
   VCAL --> S2A5["Stage 2a.5: Pre-Policy Visual + Mechanistic Gate (1 Backtrack or Honest blocked_calibration)"]
   S2A5 --> S2B["Stage 2b: Holdout Unlock + Policy Surface + Paired PSA + Clean-Room reproduce.py"]

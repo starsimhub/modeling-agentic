@@ -17,6 +17,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -110,13 +111,17 @@ def ensure_python_deps() -> None:
         ("matplotlib", "matplotlib"),
         ("pdfplumber", "pdfplumber"),
         ("pypdf", "pypdf"),
+        ("starsim", "starsim>=4.0.3,<5"),
     ]
     missing = []
     for mod, pkg in needed:
         try:
-            __import__(mod)
+            m = __import__(mod)
         except ImportError:
             missing.append(pkg)
+            continue
+        if mod == "starsim" and not (4, 0, 3) <= tuple(int(x) for x in re.findall(r"\d+", getattr(m, "__version__", ""))[:3]) < (5,):
+            missing.append(pkg)  # An old Starsim: install the pinned one over it
     if missing:
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "-q", *missing],

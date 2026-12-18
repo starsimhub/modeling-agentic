@@ -219,6 +219,19 @@ def select_calibration_freeze_files(model_dir: Path) -> tuple[dict[str, str], di
     cal_f = {k: v for k, v in all_f.items() if _is_calibration_freeze_file(k)}
     return (cal_f, {k: v for k, v in all_f.items() if k not in cal_f}) if cal_f else (all_f, {})
 
+def _starsim_version() -> str | None:
+    """Installed Starsim version, read from its `version.py` without importing it (package metadata can be stale for a dev install); None if not found."""
+    import importlib.util
+    try:
+        spec = importlib.util.find_spec("starsim")
+        if spec is None or not spec.origin:
+            return None
+        m = re.search(r"""^__version__\s*(?::\s*str\s*)?=\s*['"]([^'"]+)['"]""", (Path(spec.origin).parent / "version.py").read_text(encoding="utf-8"), re.M)
+        return m.group(1) if m else None
+    except (OSError, ValueError, ImportError):
+        return None
+
+
 def _hash_path_map(path_map: dict[str, str]) -> str:
     return hashlib.sha256("".join(f"{r}:{path_map[r]}\n" for r in sorted(path_map)).encode("utf-8")).hexdigest()
 
@@ -938,6 +951,7 @@ class HoldoutSealManager:
             "pre_unlock_predictions_sha256": dict(led.get("pre_unlock_predictions_sha256") or {}),
             "predictions_unchanged": integ.get("predictions_unchanged") if isinstance(integ, dict) else None,
             "frozen_prediction_path_verified": integ.get("frozen_prediction_path_verified") if isinstance(integ, dict) else None,
+            "pre_holdout_starsim_version": led.get("pre_holdout_starsim_version"), "starsim_version": _starsim_version(),
             "n_rows_stripped": int(led.get("n_rows_stripped", 0)), "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
             **{k: list(led.get(k) or []) for k in ("pre_access_sealed_files", "post_stage1_sealed_files", "stripped_files", "quarantined_files", "exempt_files", "unsealed_files", "residual_leak_warnings", "events")},
         }
@@ -1466,6 +1480,7 @@ class HoldoutSealManager:
                 ),
                 "pre_unlock_predictions_sha256": pred_hashes,
                 "freeze_digest_includes_preds": True,
+                "pre_holdout_starsim_version": _starsim_version(),
             })
             code_dig, _, f_dig, d_dig = self._compute_freeze_components(led)
             led.update({"pre_holdout_code_digest": code_dig, "pre_holdout_freeze_digest": f_dig, "last_post_unlock_driver_digest": d_dig, "post_unlock_driver_edits": 0})

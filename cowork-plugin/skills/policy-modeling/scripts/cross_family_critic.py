@@ -11,7 +11,8 @@ Works symmetrically from Claude Desktop/Cowork, Claude Code, or OpenAI Codex:
       * `codex`  : local `codex exec` CLI (read-only, `--image` multimodal)
       * `openai` : OpenAI Chat Completions HTTPS API (`OPENAI_API_KEY`, multimodal image_url)
       * `gemini` : Google Gemini `generateContent` HTTPS API (`GEMINI_API_KEY`, multimodal inlineData)
-      * `claude` : Anthropic Messages HTTPS API (`ANTHROPIC_API_KEY`, multimodal base64 image) or `claude -p`
+      * `claude` : Anthropic Messages HTTPS API (`ANTHROPIC_API_KEY`, multimodal base64 image) or `claude -p`;
+                   through a gateway when `ANTHROPIC_BASE_URL` is set (key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`)
   - Highlights cross-provider consensus HIGH findings and caps output to <=4 HIGH + <=2 MEDIUM.
   - Also exports a 1-click pasteable `output/external_critic_packet.md` for zero-key manual review.
 """
@@ -54,7 +55,8 @@ def load_env_file(path: Path | None) -> dict[str, str]:
             continue
         k, v = line.split("=", 1)
         k, v = k.strip(), v.strip().strip('"').strip("'")
-        if k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY") and v:
+        if k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
+                 "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL") and v:
             out[k] = v
     return out
 
@@ -136,6 +138,7 @@ def build_specialist_prompts(ws: Path, ledger: dict[str, Any]) -> dict[str, tupl
         "2. Calibration/Bayesian sampler correctness, holdout leakage, algebraic vs same-engine trial replay, "
         "MAP-centered priors passed to identifiability_report, or biological parameters drifting out of empirical range.\n"
         "3. Comparator/backbone symmetry, nested/phased portfolio inheritance, and secondary/sensitivity branch truncation or reference-denominator parity.\n"
+        "4. For a Starsim model, the declared rates, units, durations and solver, anything `sim.describe()` marks [Guessed: ...], and own simulation code that physics_memo.md does not justify.\n"
         "Respond ONLY with valid JSON (max 3 HIGH issues):\n"
         '{"verdict": "PASS"|"REVISE", "summary": "<1-2 sentences>", "critical_issues": [{"id": "M-01", "severity": "HIGH", "axis": "math_sampler", "claim": "...", "evidence": "file:line/value", "fix": "..."}]}\n\n'
         f"## Study Ledger\n```json\n{ledger_json}\n```\n\n## Model Source Files\n" + "\n\n".join(py_chunks)
@@ -209,9 +212,25 @@ def extract_json_verdict(text: str) -> dict[str, Any]:
     return {"verdict": "ERROR", "summary": "Unparseable non-JSON critic output", "critical_issues": []}
 
 
+def _anthropic_endpoint(env: dict[str, str]) -> tuple[str, str]:
+    """Return (messages URL, key) for the Anthropic API, or a gateway when ANTHROPIC_BASE_URL is set.
+
+    With a gateway the key comes from ANTHROPIC_AUTH_TOKEN (Claude Code's convention), else ANTHROPIC_API_KEY.
+    """
+    base = env.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    if base:
+        key = env.get("ANTHROPIC_AUTH_TOKEN", "").strip() or env.get("ANTHROPIC_API_KEY", "").strip()
+    else:
+        base = "https://api.anthropic.com"
+        key = env.get("ANTHROPIC_API_KEY", "").strip()
+    return f"{base}/v1/messages", key
+
+
 def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: int = 180) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", **headers}, method="POST")
+    # Some gateways sit behind Cloudflare, which rejects urllib's default "Python-urllib/3.x" User-Agent.
+    base_headers = {"Content-Type": "application/json", "User-Agent": "cross-family-critic/1.0"}
+    req = urllib.request.Request(url, data=body, headers={**base_headers, **headers}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -415,9 +434,9 @@ def call_provider(
             return extract_json_verdict(txt)
 
         if prov == "claude":
-            key = env.get("ANTHROPIC_API_KEY", "")
+            url, key = _anthropic_endpoint(env)
             if not key:
-                return {"verdict": "ERROR", "summary": "ANTHROPIC_API_KEY not set", "critical_issues": []}
+                return {"verdict": "ERROR", "summary": "ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN with ANTHROPIC_BASE_URL) not set", "critical_issues": []}
             content_c: list[dict[str, Any]] = []
             for img in images[:4]:
                 content_c.append({
@@ -426,7 +445,7 @@ def call_provider(
                 })
             content_c.append({"type": "text", "text": prompt})
             data = _http_post_json(
-                "https://api.anthropic.com/v1/messages",
+                url,
                 {"model": mdl, "max_tokens": 4096, "messages": [{"role": "user", "content": content_c}]},
                 {"x-api-key": key, "anthropic-version": "2023-06-01"},
                 timeout_s=timeout_s,
@@ -448,7 +467,7 @@ def resolve_providers(requested: list[str], caller_family: str, env: dict[str, s
                 cands.append("codex")
             elif env.get("OPENAI_API_KEY"):
                 cands.append("openai")
-        if cf != "claude" and env.get("ANTHROPIC_API_KEY"):
+        if cf != "claude" and _anthropic_endpoint(env)[1]:
             cands.append("claude")
         if cf != "gemini" and (env.get("GEMINI_API_KEY") or env.get("GOOGLE_API_KEY")):
             cands.append("gemini")

@@ -11,7 +11,8 @@ You are strictly **READ-ONLY** — do NOT edit any files.
 Hunt specifically for **silent code, mathematical, and statistical bugs**:
 1. **Time indexing, masks, units & transition equations:** wrong time origin, disabled intervention masks, sign/unit mismatches, mass/population conservation leaks, flat constant outputs, impossible efficacy `>100%`.
 2. **Calibration & Bayesian sampler correctness:** proposal-density mismatch, boundary clipping bias, holdout leakage, algebraic vs. same-engine trial replay, calibrated biological parameters drifting outside empirical ranges, MAP-centered sampling priors passed to `identifiability_report()`, or narrow bootstrap-of-means CIs masking PSA uncertainty.
-3. **Comparator & backbone symmetry:** intervention arm silently altering shared clinical care, re-linkage, or background coverage compared to baseline.
+3. **Starsim models:** check the declared model through `sim.describe()` (rates and their units, durations, R0, the solver, and anything marked `[Default: ...]` or `[Guessed: ...]`), new diseases, transitions or modules added outside the frozen Stage-2a engine, and own simulation code that `physics_memo.md` does not justify.
+4. **Comparator & backbone symmetry:** intervention arm silently altering shared clinical care, re-linkage, or background coverage compared to baseline.
 
 Return `"verdict": "PASS"` if there are NO genuine `HIGH` code/math/sampler defects. Respond ONLY with valid JSON (max 3 highest-impact `HIGH` issues):
 ```json

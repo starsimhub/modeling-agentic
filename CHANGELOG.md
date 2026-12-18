@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Models in Starsim v4
+- **The agent builds its models with Starsim v4** (every model-writing prompt in `v3/prompts/templates.py`, `_FIT_AMPLITUDE_DIRECTIVE`, and the Cowork plugin), with own code only for forms Starsim cannot express and the reason in the physics memo. Likelihoods for `v3.lib.calib`'s samplers come from `ss.fitting.loglik()`, or Starsim's particle filter for a stochastic compartmental sim; step-halving advice is per solver; Stage 2b runs arms by restarting the frozen sim with lever values.
+- **Verifier** (`v3/_verifier/repro.py`): the post-freeze bolt-on check catches a Stage 2b driver that adds a Starsim disease (built-in or declared), network, demography, state, transition or module subclass outside the frozen engine, and warns on a new `ss.Sim()`. A file that imports Starsim counts as an engine even with no functions.
+- **Holdout seal** (`v3/holdout_seal.py`, `v3/_verifier/policy.py`): records the Starsim version with the frozen model, and the verifier warns if it changed after unlock.
+- **Dependencies:** `starsim>=4.0.3,<5` in `requirements.txt`, the preflight and the VM setup (both reject an older Starsim); Python 3.12 or later.
+- **Smoke runs** (`scripts/smoke_v3.py`): `--critic claude` runs the critics on Claude, for machines without Codex.
+- **Calibration in one call** (`v3/lib/calibrate.py`): `calibrate.run(sim, likelihood)` fits a Starsim model with `sim.fit()` and writes `calibration.json` (convergence, identifiability, rolling-origin folds, synthetic recovery, step-halving, predictive tails, `stage2a_status` from the checks), `calibration_fit.csv`, the draws (also frozen into `model/frozen_posterior.py` for the clean room), `pivotal_target_checks.json` and a fit figure; `calibrate.coupling_probe()` is the model's `v3_coupling_probe`.
+- **Tests:** `tests/test_v46_starsim.py` runs a Starsim model through the clean-room repro and coupling probe, the bolt-on check and the seal, and runs `calibrate.run()` on a small model through the verifier's Stage 2a checks.
+
 ## v4.4.1 (2026-12-15) — Grey-Literature Connectors, Cross-Stream Data Tension, & Human Calibration/Data View Dashboard
 - **Grey-Literature Acquisition Connectors (`v3/lib/acquire_sources.py`, `v3/lib/acquire.py`):**
   - Added two vetted connectors (expanding `_VETTED_SOURCES` from 6 to 8, delegated cleanly on `EvidenceStore` while keeping `v3/lib/acquire.py` at `1,095/1,100` LOC): `who_iris_search()` (unauthenticated WHO IRIS DSpace 7 search with `https://iris.who.int` PDF bitstream pinning, full-metadata blinding, and fail-closed `before_year`/`after_year` cutoffs) and `discover_document_links()` (HTML PDF/CSV/XLSX/ZIP + optional figure-image harvester with HTTP(S) allowlist, SSRF guard, page+URL blinding, and Wayback root-relative URL unwrapping).

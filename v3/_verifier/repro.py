@@ -1156,6 +1156,17 @@ _ENGINE_PATCH_ATTRS = frozenset({
     "params", "parameters", "defaults", "config", "rates", "transition_matrix",
 })
 _ODE_SOLVER_UNCOND = frozenset({"solve_ivp", "odeint"})
+# Starsim calls and base classes that add model structure (diseases, networks, demography, states); in a Stage-2b driver each is a bolt-on.
+# Interventions, products and analyzers may be called (an arm's delivery), but not subclassed. Names as of Starsim 4.0.3.
+_STARSIM_STRUCTURE_CALLS = frozenset({
+    "Disease", "AgentDisease", "SIR", "SIS", "SEIR", "Pregnancy",
+    "Network", "DynamicNetwork", "RandomNet", "SexualNet", "DegreeNet", "MixingPool", "BreastfeedingNet", "PrenatalNet", "PostnatalNet",
+    "Demographics", "Births", "Deaths", "Connector", "Module",
+    "states", "State", "BoolState", "Arr", "BoolArr", "FloatArr", "IntArr", "CatArr", "TimeArr",
+})
+_STARSIM_MODULE_BASES = (_STARSIM_STRUCTURE_CALLS - {"states", "State", "BoolState", "Arr", "BoolArr", "FloatArr", "IntArr", "CatArr", "TimeArr"}) | {
+    "Intervention", "Product", "Vaccine", "Treatment", "Diagnostic", "Delivery", "Event", "vaccinate", "screen", "treat", "modify",
+}
 _ODE_SOLVER_SCIPY = frozenset({"solve_ivp", "odeint", "ode", "RK45", "RK23", "DOP853", "Radau", "BDF", "LSODA"})
 
 
@@ -1168,6 +1179,13 @@ def _looks_like_engine_module(fp: Path) -> bool:
         tree = ast.parse(src, filename=fp.name)
     except (OSError, SyntaxError):
         return False
+    imports_starsim = any(
+        (isinstance(n, ast.Import) and any(al.name.split(".")[0] == "starsim" for al in n.names))
+        or (isinstance(n, ast.ImportFrom) and n.level == 0 and (n.module or "").split(".")[0] == "starsim")
+        for n in ast.walk(tree)
+    )
+    if imports_starsim:  # A Starsim model may be declared with no functions at all
+        return True
     has_def = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for n in tree.body)
     if not has_def:
         return False
@@ -1297,6 +1315,32 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
                         if al.name in frozen_stems:
                             frozen_mod_refs.add(al.asname or al.name)
 
+        # Starsim: `import starsim as ss` -> {"ss"}; `from starsim import Disease` -> {"Disease": "Disease"}; `D = ss.Disease` -> {"D": "Disease"}
+        ss_mods: set[str] = set()
+        ss_syms: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                ss_mods |= {al.asname or "starsim" for al in node.names if al.name.split(".")[0] == "starsim"}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] == "starsim":
+                for al in node.names:
+                    if al.name == "*":
+                        ss_syms.update({nm: nm for nm in _STARSIM_STRUCTURE_CALLS | _STARSIM_MODULE_BASES | {"Sim"}})
+                    else:
+                        ss_syms[al.asname or al.name] = al.name
+
+        def _starsim_name(expr: ast.AST) -> str | None:
+            """The Starsim name an expression refers to (`ss.Disease`, `ss.diseases.SIR`, or an imported or rebound `Disease` -> its name)."""
+            if isinstance(expr, ast.Attribute):
+                head = (_dotted_name(expr.value) or "").split(".")[0]
+                return expr.attr if (head in ss_mods or head in ss_syms) else None
+            if isinstance(expr, ast.Name):
+                return ss_syms.get(expr.id)
+            return None
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and (ssn := _starsim_name(node.value)):
+                ss_syms[node.targets[0].id] = ssn
+
         # Single-hop local rebinding: `e = engine`, `e = model.engine`, `e = importlib.import_module("model.engine")`
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -1353,7 +1397,7 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
                 ):
                     cname = str(fn.args[1].value)
                     ode_solver_aliases.add(cname)
-                if cname in ode_solver_aliases:
+                if cname in ode_solver_aliases and _starsim_name(fn) is None:  # not Starsim's own `ss.solvers.ode`
                     first_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in ("fun", "func")), None)
                     if first_arg is not None and _is_frozen_rhs_arg(first_arg):
                         file_warns.append(f"calls ODE solver {cname}() on frozen engine RHS (prefer exposing simulate() inside frozen engine)")
@@ -1364,6 +1408,21 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
                         file_findings.append(f"monkey-patches frozen target '{ft}' via setattr()")
                 elif cname in ("exec", "eval"):
                     file_warns.append(f"uses dynamic {cname}() inside unfrozen driver (requires Stage-4a math critic review)")
+                elif (ssn := _starsim_name(fn)) in _STARSIM_STRUCTURE_CALLS:
+                    file_findings.append(f"adds Starsim model structure ss.{ssn}() outside the frozen Stage-2a engine")
+                elif ssn == "Sim":
+                    file_warns.append("builds a new ss.Sim() (prefer the frozen engine's sim with sim.new() for each arm)")
+
+            elif isinstance(node, ast.ClassDef):
+                ss_bases = [b for b in (_starsim_name(base) for base in node.bases) if b in _STARSIM_MODULE_BASES]
+                if ss_bases:
+                    file_findings.append(f"defines a Starsim module '{node.name}' (subclass of ss.{ss_bases[0]}) outside the frozen Stage-2a engine")
+
+            elif isinstance(node, ast.BinOp) and (
+                (isinstance(node.op, ast.RShift) and not isinstance(node.left, ast.Constant) and isinstance(node.right, ast.BinOp) and isinstance(node.right.op, ast.MatMult))
+                or (isinstance(node.op, ast.MatMult) and isinstance(node.left, ast.BinOp) and isinstance(node.left.op, ast.RShift))
+            ):  # `S >> I @ rate` or `(S >> I) @ rate`, even when the states come from the frozen engine
+                file_findings.append("declares a new Starsim transition (`A >> B @ rate`) outside the frozen Stage-2a engine")
 
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 low_fn = node.name.lower()
